@@ -402,19 +402,19 @@ impl Writer {
     pub(super) fn seal(&mut self, b: Budget, over_cap: bool) -> io::Result<()> {
         let w = self;
         let mut parts = BTreeMap::<u64, Vec<Record>>::new();
-        // The records were compared with the file when it was written (or buffered directly in WAL2 head).
-        let mut wal = std::mem::take(&mut w.wal);
+        // Keep `w.wal` intact until transaction commits so a retryable failure
+        // (e.g. StorageFull or injected block fault) never loses buffered WAL2 rows.
+        let mut wal: Vec<Record> = Vec::new();
         if let Some(active) = w.m.active_wal.take() {
             let expected_count = w.wal2.as_ref().map_or(0, |w2| w2.count);
             let mem_matches = w.wal2.as_ref().is_some_and(|w2| {
                 w2.file_id == active.file
-                    && wal.len() as u64 == expected_count
+                    && w.wal.len() as u64 == expected_count
                     && (expected_count == 0
-                        || (wal.first().map(|r| r.sequence) == Some(w2.base_sequence)
-                            && wal.last().map(|r| r.sequence) == Some(w2.written_high)))
+                        || (w.wal.first().map(|r| r.sequence) == Some(w2.base_sequence)
+                            && w.wal.last().map(|r| r.sequence) == Some(w2.written_high)))
             });
             if !mem_matches {
-                wal.clear();
                 let path = w.root.join(active.name());
                 let file = super::secure::open_regular_file_read(&path)?;
                 let scanned = super::wal2::scan(
@@ -425,6 +425,7 @@ impl Writer {
                     None,
                     None,
                     None,
+                    None,
                 )?;
                 wal = scanned.rows;
                 for loss in scanned.losses {
@@ -432,9 +433,11 @@ impl Writer {
                 }
                 w.m.high = w.m.high.max(scanned.last_seq);
             } else if let Some(w2) = &w.wal2 {
+                wal.clone_from(&w.wal);
                 for loss in &w2.losses {
                     w.m.loss(loss.clone());
                 }
+                w.m.high = w.m.high.max(w2.written_high);
             }
             w.m.synced_high = Some(w.m.high);
             // Also drain any legacy format-1 WAL frames if mixed.
@@ -444,11 +447,12 @@ impl Writer {
         } else {
             let committed = || w.m.frames.iter().filter(|f| !f.block);
             let (first, last) = (committed().next(), committed().next_back());
-            if wal.len() as u64 != committed().map(|f| f.count).sum::<u64>()
-                || wal.first().map(|r| r.sequence) != first.map(|f| f.first)
-                || wal.last().map(|r| r.sequence) != last.map(|f| f.last)
+            if w.wal.len() as u64 == committed().map(|f| f.count).sum::<u64>()
+                && w.wal.first().map(|r| r.sequence) == first.map(|f| f.first)
+                && w.wal.last().map(|r| r.sequence) == last.map(|f| f.last)
             {
-                wal.clear();
+                wal.clone_from(&w.wal);
+            } else {
                 for f in committed() {
                     wal.append(&mut f.read(&w.root)?);
                 }

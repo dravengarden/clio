@@ -1,7 +1,9 @@
 //! Records of a WAL frame as a JSON array. Each record repeats its whole series, so
 //! parse a series once and recognize it by its text from then on.
 use super::{Record, block, fold::Map, io};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
+#[cfg(test)]
+use serde::Serialize;
 use serde_json::value::RawValue;
 use std::sync::Arc;
 use vela_core::raw::{Sample, SampleValue, Series};
@@ -27,6 +29,7 @@ struct StoredSample<'a> {
 
 /// A JSON array of records under construction. Admission needs the length of the
 /// sample.
+#[cfg(test)]
 #[derive(Default)]
 pub(super) struct Text {
     data: Vec<u8>,
@@ -34,8 +37,10 @@ pub(super) struct Text {
     last: usize,
     sample: usize,
 }
+#[cfg(test)]
 impl Text {
     /// With room for this many bytes.
+    #[allow(dead_code)]
     pub fn with_capacity(len: usize) -> Self {
         Self {
             data: Vec::with_capacity(len),

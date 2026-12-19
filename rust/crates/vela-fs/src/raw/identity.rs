@@ -34,6 +34,7 @@ impl Identity {
 }
 
 /// A sample to append.
+#[derive(Clone)]
 pub struct Incoming {
     sample: Sample,
     /// Of the series of the sample.

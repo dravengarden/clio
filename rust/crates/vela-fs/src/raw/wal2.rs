@@ -6,7 +6,7 @@ use super::{
     codec::{self, binary, get, put},
     crc32c::{crc32c, crc32c_append},
     fold::{self, Map},
-    invalid, io, pread_into,
+    hash, invalid, io, pread_into,
     selector::Filter,
 };
 use std::sync::Arc;
@@ -132,14 +132,36 @@ impl Encoder {
             series_ids: Map::default(),
             next_id: 0,
             pending_defs: Vec::new(),
-            payload_buf: Vec::with_capacity(64 << 10),
-            frame_buf: Vec::with_capacity(64 << 10),
+            payload_buf: Vec::new(),
+            frame_buf: Vec::new(),
+        }
+    }
+
+    pub(super) fn from_scanned(defs: &[(Hash, u32)]) -> Self {
+        let mut series_ids = Map::with_capacity_and_hasher(defs.len(), fold::State);
+        let mut next_id = 0u32;
+        for &(h, sid) in defs {
+            series_ids.insert(h, sid);
+            next_id = next_id.max(sid.saturating_add(1));
+        }
+        Self {
+            series_ids,
+            next_id,
+            pending_defs: Vec::new(),
+            payload_buf: Vec::new(),
+            frame_buf: Vec::new(),
         }
     }
 
     pub(super) fn clear_frames(&mut self) {
         self.frame_buf.clear();
         self.pending_defs.clear();
+        if self.frame_buf.capacity() > 128 << 10 {
+            self.frame_buf.shrink_to(64 << 10);
+        }
+        if self.payload_buf.capacity() > 128 << 10 {
+            self.payload_buf.shrink_to(64 << 10);
+        }
     }
 
     /// Commit newly assigned `SeriesDef` IDs after `write_all` succeeds.
@@ -152,6 +174,18 @@ impl Encoder {
 
     pub(super) fn frame_bytes(&self) -> &[u8] {
         &self.frame_buf
+    }
+
+    pub(super) fn contains(&self, hash: &Hash) -> bool {
+        self.series_ids.contains_key(hash)
+    }
+
+    /// Conservative resident memory retained by this encoder's series map.
+    pub(super) fn memory_bytes(&self) -> usize {
+        self.series_ids
+            .capacity()
+            .saturating_mul(size_of::<Hash>() + size_of::<u32>() + 16)
+            .saturating_add(self.pending_defs.len().saturating_mul(40))
     }
 
     /// Encode new `SeriesDef` entries (strictly before `SampleBatch`) and a `SampleBatch`
@@ -390,19 +424,79 @@ impl Encoder {
         if losses.is_empty() {
             return Ok(());
         }
-        let buf = &mut self.payload_buf;
-        buf.clear();
-        put(losses.len() as u64, buf);
-        for l in losses {
-            put(l.source.len() as u64, buf);
-            buf.extend_from_slice(l.source.as_bytes());
-            put(l.cause.len() as u64, buf);
-            buf.extend_from_slice(l.cause.as_bytes());
-            buf.extend_from_slice(&l.from_ns.to_le_bytes());
-            buf.extend_from_slice(&l.through_ns.to_le_bytes());
-            buf.extend_from_slice(&l.count.to_le_bytes());
+        // Chunk LossRecord frames strictly below both the 4,096-entry decoder cap
+        // and MAX_FRAME bytes.
+        let mut idx = 0;
+        while idx < losses.len() {
+            let mut end = idx;
+            let mut est = 10usize;
+            while end < losses.len() && (end - idx) < 4096 {
+                let l = &losses[end];
+                let entry_est = 10 + l.source.len() + 10 + l.cause.len() + 24;
+                if end > idx && est.saturating_add(entry_est) > MAX_FRAME / 2 {
+                    break;
+                }
+                if est.saturating_add(entry_est) > MAX_FRAME {
+                    return Err(invalid());
+                }
+                est = est.saturating_add(entry_est);
+                end += 1;
+            }
+            let chunk = &losses[idx..end];
+            let buf = &mut self.payload_buf;
+            buf.clear();
+            put(chunk.len() as u64, buf);
+            for l in chunk {
+                put(l.source.len() as u64, buf);
+                buf.extend_from_slice(l.source.as_bytes());
+                put(l.cause.len() as u64, buf);
+                buf.extend_from_slice(l.cause.as_bytes());
+                buf.extend_from_slice(&l.from_ns.to_le_bytes());
+                buf.extend_from_slice(&l.through_ns.to_le_bytes());
+                buf.extend_from_slice(&l.count.to_le_bytes());
+            }
+            push_frame(KIND_LOSS_RECORD, buf, &mut self.frame_buf)?;
+            idx = end;
         }
-        push_frame(KIND_LOSS_RECORD, buf, &mut self.frame_buf)
+        Ok(())
+    }
+}
+
+/// Optional incremental pacing & row-weight budget for lock-free WAL2 snapshot scans.
+pub(super) struct ScanBudget<'a> {
+    pub pace: Option<&'a vela_compute::Pacer>,
+    pub live_limit: Option<u64>,
+    pub live: u64,
+    pub exhausted: bool,
+}
+
+impl<'a> ScanBudget<'a> {
+    pub(super) fn new(pace: Option<&'a vela_compute::Pacer>, live_limit: Option<u64>) -> Self {
+        Self {
+            pace,
+            live_limit,
+            live: 0,
+            exhausted: false,
+        }
+    }
+
+    fn charge_io(&mut self, bytes: usize) -> bool {
+        if self.pace.is_some_and(|p| !p.batch(bytes)) {
+            self.exhausted = true;
+            return false;
+        }
+        true
+    }
+
+    fn charge_row(&mut self, r: &Record) -> bool {
+        let w = super::segments::weight(r);
+        let next = self.live.saturating_add(w);
+        if self.live_limit.is_some_and(|lim| next > lim) {
+            self.exhausted = true;
+            return false;
+        }
+        self.live = next;
+        true
     }
 }
 
@@ -429,10 +523,15 @@ pub(super) struct Scanned {
     pub valid_end: u64,
     /// True if non-zero trailing garbage, truncated frame, or CRC32C mismatch was encountered.
     pub saw_torn_tail: bool,
+    /// True if scanning stopped early due to query pacing or memory/row budget exhaustion.
+    pub exhausted: bool,
+    /// Exact `(canonical_hash, series_id)` definitions read from `SeriesDef` frames when unfiltered.
+    pub series_defs: Vec<(Hash, u32)>,
 }
 
 /// Scan an active `WAL2` segment forward using `pread` only, checking per-frame CRC32C
 /// up to the last valid frame without ever trusting file size.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn scan(
     file: &File,
     expected_wal_id: u64,
@@ -441,10 +540,30 @@ pub(super) fn scan(
     range: Option<(u64, u64)>,
     filter: Option<&Filter>,
     known: Option<&block::Known>,
+    mut budget: Option<&mut ScanBudget<'_>>,
 ) -> io::Result<Scanned> {
     let file_len = file.metadata()?.len();
     if file_len < HEADER_LEN as u64 {
         return Err(invalid());
+    }
+    if let Some(b) = budget.as_deref_mut()
+        && !b.charge_io(HEADER_LEN)
+    {
+        return Ok(Scanned {
+            rows: Vec::new(),
+            selected_series: Vec::new(),
+            losses: Vec::new(),
+            first_seq: 0,
+            last_seq: 0,
+            total_count: 0,
+            total_payload_bytes: 0,
+            min_ns: u64::MAX,
+            max_ns: 0,
+            valid_end: 0,
+            saw_torn_tail: false,
+            exhausted: true,
+            series_defs: Vec::new(),
+        });
     }
     let mut chunk = Vec::new();
     pread_into(file, 0, HEADER_LEN, &mut chunk)?;
@@ -464,6 +583,8 @@ pub(super) fn scan(
         max_ns: 0,
         valid_end: offset,
         saw_torn_tail: false,
+        exhausted: false,
+        series_defs: Vec::new(),
     };
 
     let mut frame_hdr = Vec::with_capacity(FRAME_HEADER_LEN);
@@ -498,6 +619,12 @@ pub(super) fn scan(
             out.saw_torn_tail = true;
             break;
         }
+        if let Some(b) = budget.as_deref_mut()
+            && !b.charge_io(FRAME_HEADER_LEN + payload_len)
+        {
+            out.exhausted = true;
+            break;
+        }
         pread_into(
             file,
             offset + FRAME_HEADER_LEN as u64,
@@ -511,17 +638,29 @@ pub(super) fn scan(
         }
 
         let decode_res = match kind {
-            KIND_SERIES_DEF => decode_series_def(&payload, &mut series_table, filter, known),
+            KIND_SERIES_DEF => decode_series_def(
+                &payload,
+                &mut series_table,
+                filter,
+                known,
+                budget.as_deref_mut(),
+                filter.is_none().then_some(&mut out.series_defs),
+            ),
             KIND_SAMPLE_BATCH => decode_sample_batch(
                 &payload,
                 &mut series_table,
                 &mut expected_seq,
                 range,
+                budget.as_deref_mut(),
                 &mut out,
             ),
             KIND_LOSS_RECORD => decode_losses(&payload, &mut out.losses),
             _ => Err(invalid()),
         };
+        if out.exhausted || budget.as_deref().is_some_and(|b| b.exhausted) {
+            out.exhausted = true;
+            break;
+        }
         if decode_res.is_err() {
             out.saw_torn_tail = true;
             break;
@@ -544,35 +683,60 @@ fn decode_series_def(
     table: &mut Vec<impl WalSeriesSlot>,
     filter: Option<&Filter>,
     known: Option<&block::Known>,
+    mut budget: Option<&mut ScanBudget<'_>>,
+    mut defs_out: Option<&mut Vec<(Hash, u32)>>,
 ) -> io::Result<()> {
     let count = usize::try_from(get(&mut b)?).map_err(|_| invalid())?;
     if count == 0 {
         return Err(invalid());
     }
     let start_len = table.len();
+    let start_defs = defs_out.as_ref().map_or(0, |v| v.len());
+    let truncate = |table: &mut Vec<_>, defs_out: &mut Option<&mut Vec<(Hash, u32)>>| {
+        table.truncate(start_len);
+        if let Some(defs) = defs_out.as_deref_mut() {
+            defs.truncate(start_defs);
+        }
+    };
     for _ in 0..count {
         let sid = get(&mut b)?;
         if sid != table.len() as u64 {
-            table.truncate(start_len);
+            truncate(table, &mut defs_out);
             return Err(invalid());
         }
         let len = usize::try_from(get(&mut b)?).map_err(|_| invalid())?;
         if len > MAX_FRAME {
-            table.truncate(start_len);
+            truncate(table, &mut defs_out);
             return Err(invalid());
         }
         let Some((bytes, rest)) = b.split_at_checked(len) else {
-            table.truncate(start_len);
+            truncate(table, &mut defs_out);
             return Err(invalid());
         };
         b = rest;
-        let selected = resolve_series(bytes, filter, known).inspect_err(|_| {
-            table.truncate(start_len);
-        })?;
+        let selected = match resolve_series(bytes, filter, known) {
+            Ok(selected) => selected,
+            Err(e) => {
+                truncate(table, &mut defs_out);
+                return Err(e);
+            }
+        };
+        if selected.is_some()
+            && let Some(bd) = budget.as_deref_mut()
+            && !bd.charge_io(block::parsed_bytes(len))
+        {
+            truncate(table, &mut defs_out);
+            return Ok(());
+        }
+        if let Some(defs) = defs_out.as_deref_mut()
+            && let Ok(sid_u32) = u32::try_from(sid)
+        {
+            defs.push((hash(bytes), sid_u32));
+        }
         table.push(WalSeriesSlot::from_opt(selected));
     }
     if !b.is_empty() {
-        table.truncate(start_len);
+        truncate(table, &mut defs_out);
         return Err(invalid());
     }
     Ok(())
@@ -658,6 +822,7 @@ fn decode_sample_batch<S: WalSeriesSlot>(
     table: &mut [S],
     expected_seq: &mut u64,
     range: Option<(u64, u64)>,
+    mut budget: Option<&mut ScanBudget<'_>>,
     out: &mut Scanned,
 ) -> io::Result<()> {
     let seq_base = read_u64_le(&mut b)?;
@@ -789,13 +954,17 @@ fn decode_sample_batch<S: WalSeriesSlot>(
                 if !sample.valid() {
                     return Err(invalid());
                 }
-                decoded_rows.push((
-                    sid,
-                    Record {
-                        sequence: seq_base + i as u64,
-                        sample,
-                    },
-                ));
+                let rec = Record {
+                    sequence: seq_base + i as u64,
+                    sample,
+                };
+                if let Some(bd) = budget.as_deref_mut()
+                    && !bd.charge_row(&rec)
+                {
+                    out.exhausted = true;
+                    return Ok(());
+                }
+                decoded_rows.push((sid, rec));
             }
         }
     } else if all_int {
@@ -832,13 +1001,17 @@ fn decode_sample_batch<S: WalSeriesSlot>(
                 if !sample.valid() {
                     return Err(invalid());
                 }
-                decoded_rows.push((
-                    sid,
-                    Record {
-                        sequence: seq_base + i as u64,
-                        sample,
-                    },
-                ));
+                let rec = Record {
+                    sequence: seq_base + i as u64,
+                    sample,
+                };
+                if let Some(bd) = budget.as_deref_mut()
+                    && !bd.charge_row(&rec)
+                {
+                    out.exhausted = true;
+                    return Ok(());
+                }
+                decoded_rows.push((sid, rec));
             }
         }
     } else {
@@ -883,13 +1056,17 @@ fn decode_sample_batch<S: WalSeriesSlot>(
                 if !sample.valid() {
                     return Err(invalid());
                 }
-                decoded_rows.push((
-                    sid,
-                    Record {
-                        sequence: seq_base + i as u64,
-                        sample,
-                    },
-                ));
+                let rec = Record {
+                    sequence: seq_base + i as u64,
+                    sample,
+                };
+                if let Some(bd) = budget.as_deref_mut()
+                    && !bd.charge_row(&rec)
+                {
+                    out.exhausted = true;
+                    return Ok(());
+                }
+                decoded_rows.push((sid, rec));
             }
         }
         if !b.is_empty() {

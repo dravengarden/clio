@@ -1,8 +1,8 @@
 //! Bounded concurrent LRU cache of verified immutable `CLB2`/`CLB3` footers
 //! keyed by `(path, len, manifest_digest, dev, ino, mtime, ctime)`.
-use super::{Found, Group, Hash, Places, Selected, series};
+use super::{Found, Group, Hash, Places, Selected, parsed_bytes, series};
 use crate::raw::{
-    File,
+    File, Frame,
     block::Known,
     fold::Map,
     io,
@@ -70,7 +70,35 @@ pub(super) struct DictMeta {
     pub series: OnceLock<Arc<Series>>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct FrameMeta {
+    pub format: u8,
+    pub level: Option<u8>,
+    pub decoded: usize,
+    pub first: u64,
+    pub last: u64,
+    pub count: u64,
+    pub min_ns: u64,
+    pub max_ns: u64,
+}
+
+impl From<&Frame> for FrameMeta {
+    fn from(f: &Frame) -> Self {
+        Self {
+            format: f.format,
+            level: f.level,
+            decoded: f.decoded,
+            first: f.first,
+            last: f.last,
+            count: f.count,
+            min_ns: f.min_ns,
+            max_ns: f.max_ns,
+        }
+    }
+}
+
 pub(super) struct ParsedFooter {
+    pub frame: FrameMeta,
     pub offset: u64,
     pub len: u64,
     pub size: u64,
@@ -79,6 +107,9 @@ pub(super) struct ParsedFooter {
     pub spans: Vec<(u64, u64)>,
     pub dict_bytes: Vec<u8>,
     pub dict: Vec<DictMeta>,
+    /// Precomputed across the ENTIRE dictionary so excluded exponential histogram
+    /// series inside selected groups are always skipped with `exponential = true`.
+    pub exponential: Places,
     /// Sorted by posting `Hash` -> `(start_index, count)` into `posting_ids`.
     pub postings: Vec<(Hash, u32, u32)>,
     pub posting_ids: Vec<u32>,
@@ -91,16 +122,25 @@ impl ParsedFooter {
         spans: &[(u64, u64)],
         dict_bytes: &[u8],
         dict: &[DictMeta],
+        exponential: &Places,
         postings: &[(Hash, u32, u32)],
         posting_ids: &[u32],
     ) -> usize {
+        // Charge conservative worst-case parsed `Series` memory upfront so lazy
+        // `OnceLock<Arc<Series>>` population stays strictly within `MAX_CACHE_BYTES`.
+        let parsed_series_bytes: usize = dict
+            .iter()
+            .map(|d| parsed_bytes(d.len as usize))
+            .fold(0usize, usize::saturating_add);
         std::mem::size_of_val(groups)
-            + std::mem::size_of_val(spans)
-            + dict_bytes.len()
-            + dict.len() * (size_of::<DictMeta>() + 32)
-            + std::mem::size_of_val(postings)
-            + std::mem::size_of_val(posting_ids)
-            + 512
+            .saturating_add(std::mem::size_of_val(spans))
+            .saturating_add(dict_bytes.len())
+            .saturating_add(std::mem::size_of_val(dict))
+            .saturating_add(parsed_series_bytes)
+            .saturating_add(std::mem::size_of_val(exponential.0.as_slice()))
+            .saturating_add(std::mem::size_of_val(postings))
+            .saturating_add(std::mem::size_of_val(posting_ids))
+            .saturating_add(512)
     }
 
     pub(super) fn series_at(&self, id: usize, known: Option<&Known>) -> io::Result<Arc<Series>> {
@@ -137,13 +177,9 @@ impl ParsedFooter {
 
         let candidates = hints.posting_candidates(&self.postings, &self.posting_ids);
         let mut kept: Vec<(u64, Found)> = Vec::new();
-        let mut exponential = Places::default();
 
         let mut visit_id = |id: usize| -> io::Result<()> {
             let entry = &self.dict[id];
-            if entry.exponential {
-                exponential.insert(id as u64);
-            }
             let s = self.series_at(id, Some(known))?;
             if !matches!(hints.candidate(&s), Candidate::Skip) {
                 kept.push((
@@ -182,7 +218,7 @@ impl ParsedFooter {
             groups,
             Some(Selected {
                 series: kept,
-                exponential,
+                exponential: self.exponential.clone(),
             }),
             scratch,
         ))
@@ -280,10 +316,4 @@ pub(super) fn evict_path(path: &Path) {
     if let Some(cache) = guard.as_mut() {
         cache.evict_path(path);
     }
-}
-
-#[cfg(test)]
-pub(in crate::raw) fn clear() {
-    let mut guard = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-    *guard = None;
 }

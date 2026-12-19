@@ -424,6 +424,15 @@ impl Plan {
                     decoded_bytes: f.decoded as u64,
                     frame_bytes: f.len,
                 };
+            } else if read.broken && (read.full || (f.min_ns <= to && f.max_ns >= from)) {
+                read.bounds = Bounds {
+                    series: 0,
+                    evidence: 0,
+                    workspace_bytes: 0,
+                    samples: f.count,
+                    decoded_bytes: f.decoded as u64,
+                    frame_bytes: f.len,
+                };
             }
         }
         held += duplicates.len() * 64;

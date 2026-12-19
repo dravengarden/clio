@@ -579,16 +579,31 @@ fn index(
         for g in &mut unfiltered_groups {
             g.excluded = false;
         }
+        let mut cache_exponential = Places::default();
+        for (i, d) in cache_dict.iter().enumerate() {
+            if d.exponential {
+                cache_exponential.insert(i as u64);
+            }
+        }
+        unfiltered_groups.shrink_to_fit();
+        cache_spans.shrink_to_fit();
+        cache_dict_bytes.shrink_to_fit();
+        cache_dict.shrink_to_fit();
+        cache_exponential.0.shrink_to_fit();
+        cache_postings.shrink_to_fit();
+        cache_posting_ids.shrink_to_fit();
         let est = cache::ParsedFooter::estimate_bytes(
             &unfiltered_groups,
             &cache_spans,
             &cache_dict_bytes,
             &cache_dict,
+            &cache_exponential,
             &cache_postings,
             &cache_posting_ids,
         );
         (est <= cache::MAX_ENTRY_BYTES).then(|| {
             Arc::new(cache::ParsedFooter {
+                frame: cache::FrameMeta::from(f),
                 offset,
                 len,
                 size,
@@ -597,6 +612,7 @@ fn index(
                 spans: cache_spans,
                 dict_bytes: cache_dict_bytes,
                 dict: cache_dict,
+                exponential: cache_exponential,
                 postings: cache_postings,
                 posting_ids: cache_posting_ids,
                 bytes: est,
@@ -704,6 +720,7 @@ struct Index {
     len: u64,
     size: u64,
     groups: Vec<Group>,
+    total_groups: usize,
     scratch: usize,
     selected: Option<Arc<Selected>>,
     runs: Hash,
@@ -730,6 +747,7 @@ impl Index {
         let cache_key = if let Some(path) = path {
             let key = cache::FooterKey::from_file(path, file, f.len, f.digest)?;
             if let Some(parsed) = cache::get(&key) {
+                check(parsed.frame == cache::FrameMeta::from(f))?;
                 for &(a, b) in &parsed.spans {
                     span(a, b)?;
                 }
@@ -737,11 +755,13 @@ impl Index {
                     Check::Runs => (parsed.groups.clone(), None, 0),
                     Check::All(filter) => parsed.select(filter)?,
                 };
+                let total_groups = parsed.groups.len();
                 return Ok(Self {
                     offset: parsed.offset,
                     len: parsed.len,
                     size: parsed.size,
                     groups,
+                    total_groups,
                     scratch,
                     selected: selected.map(Arc::new),
                     runs: parsed.runs,
@@ -801,11 +821,13 @@ impl Index {
             if let (Some((_, key)), Some(parsed)) = (&cache_key, &directory.cached) {
                 cache::insert(key.clone(), Arc::clone(parsed));
             }
+            let total_groups = directory.groups.len();
             Ok(Self {
                 offset,
                 len,
                 size,
                 groups: directory.groups,
+                total_groups,
                 scratch: directory.scratch,
                 selected: directory.selected,
                 runs: directory.runs,
@@ -831,6 +853,7 @@ pub(super) struct View {
     file: File,
     index: Index,
     spans: Vec<(u64, u64)>,
+    partial_selection: bool,
 }
 impl View {
     pub fn open(
@@ -859,7 +882,12 @@ impl View {
             // Verify against the streamed footer at the end of each bitmap pass.
             spans = Vec::new();
         }
-        Ok(Self { file, index, spans })
+        Ok(Self {
+            file,
+            index,
+            spans,
+            partial_selection: false,
+        })
     }
     // Only contribute authenticated candidates from time-intersecting groups,
     // and drop the others immediately. `add` can exchange the series.
@@ -1014,12 +1042,14 @@ impl View {
                     len: self.index.len,
                     size: self.index.size,
                     groups,
+                    total_groups: self.index.total_groups,
                     scratch: self.index.scratch,
                     selected: self.index.selected.clone(),
                     runs: self.index.runs,
                     cached_footer: self.index.cached_footer.clone(),
                 },
                 spans: self.spans.clone(),
+                partial_selection: true,
             };
             out.push((view, b));
         }
@@ -1040,16 +1070,11 @@ impl View {
         }))
     }
     fn cursor(mut self, f: &Frame, from: u64, to: u64, full: bool) -> io::Result<Cursor> {
-        let all = self.index.groups.len();
-        let cached_total = self
-            .index
-            .cached_footer
-            .as_ref()
-            .map_or(all, |p| p.groups.len());
+        let total = self.index.total_groups;
         self.index
             .groups
             .retain(|g| full || !g.excluded && g.min <= to && g.max >= from);
-        let selected = (self.index.groups.len() != all || self.index.groups.len() != cached_total)
+        let selected = (self.partial_selection || self.index.groups.len() != total)
             .then(|| self.index.groups.clone());
         let mut cursor = Cursor::indexed(self.file, f, self.index)?;
         if let Some(groups) = selected {

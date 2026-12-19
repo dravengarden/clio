@@ -848,6 +848,7 @@ struct MetricQueue {
 /// that no follower waits forever.
 struct Lead<'a> {
     queue: &'a MetricQueue,
+    leader_id: u64,
     ids: Vec<u64>,
 }
 impl Drop for Lead<'_> {
@@ -860,8 +861,12 @@ impl Drop for Lead<'_> {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // The leader itself unwinds; its followers get an answer.
-        for id in self.ids.drain(..).skip(1) {
+        // The leader itself unwinds; every follower (even if sorted ahead of the
+        // leader by timestamp) gets an uncertain answer.
+        for id in self.ids.drain(..) {
+            if id == self.leader_id {
+                continue;
+            }
             state
                 .answers
                 .entry(id)
@@ -1174,11 +1179,21 @@ impl StreamManager {
             evidence_access,
         );
 
-        let mut raw = raw::Writer::open(
+        let legacy_metrics_bytes = dir_bytes(&metrics_root).unwrap_or(0);
+        let raw_existing_bytes = dir_bytes(&data_dir.join(raw::ROOT)).unwrap_or(0);
+        let non_raw_bytes = storage_bytes(&data_dir)
+            .unwrap_or(0)
+            .saturating_sub(raw_existing_bytes);
+        let raw_disk_cap = metrics_max_bytes
+            .saturating_sub(legacy_metrics_bytes)
+            .min(global_max_bytes.saturating_sub(non_raw_bytes));
+
+        let mut raw = raw::Writer::open_with_budget(
             &data_dir,
             evidence_access,
             cfg.signals.metrics.raw.clone(),
             now_epoch_ms().saturating_mul(1_000_000),
+            Some(raw_disk_cap),
         )
         .map_err(|e| format!("open raw metrics: {e}"))?;
         raw.set_sync_interval(Duration::from_millis(metrics_sync_interval_ms));
@@ -1450,18 +1465,27 @@ impl StreamManager {
         drop(evict_guard);
         if let Ok(mut raw) = self.raw.lock() {
             let now = now_epoch_ms();
+            let now_ns = now.saturating_mul(1_000_000);
+            let before = raw.used().unwrap_or(0);
             let legacy = dir_bytes(&self.data_dir.join("metrics")).unwrap_or(0);
-            let cap = self.metrics_max_bytes.saturating_sub(legacy);
+            let metric_cap = self.metrics_max_bytes.saturating_sub(legacy);
+            let total_disk = dir_bytes(&self.data_dir).unwrap_or(before);
+            let other_disk = total_disk.saturating_sub(before);
+            let global_cap = write_admission_cap(self.global_max_bytes).saturating_sub(other_disk);
+            let cap = metric_cap.min(global_cap);
+            let peak = before.saturating_add(raw.workspace(now_ns)).min(cap);
             let budget = raw::Budget {
                 cap,
-                peak: cap,
+                peak,
                 max_services: self.max_streams,
-                now_ns: now.saturating_mul(1_000_000),
+                now_ns,
                 cutoff_ns: now
                     .saturating_sub(self.metrics_max_age_ms)
                     .saturating_mul(1_000_000),
             };
-            let _ = raw.flush_on_shutdown(budget);
+            if raw.flush_on_shutdown(budget).is_err() {
+                let _ = raw.force_sync_wal();
+            }
         }
         drop(log_writers);
         drop(trace_writers);
@@ -2784,6 +2808,7 @@ impl StreamManager {
             group.sort_by_cached_key(|r| r.points.iter().map(|p| p.time_unix_nano).min());
             let mut lead = Lead {
                 queue,
+                leader_id: id,
                 ids: group.iter().map(|r| r.id).collect(),
             };
             let (answers, rest) = self.commit_group(group);
@@ -2811,19 +2836,20 @@ impl StreamManager {
             panic!("injected group leader panic");
         }
         let effective_sync_ms = if self.has_metrics_sync_overrides {
-            let mut strictest = self.metrics_sync_interval_ms;
+            let mut strictest: Option<u64> = None;
             for req in &group {
                 for pt in &req.points {
-                    strictest = strictest.min(self.metrics_sync_interval_for_service(&pt.service));
-                    if strictest == 0 {
+                    let svc_ms = self.metrics_sync_interval_for_service(&pt.service);
+                    strictest = Some(strictest.map_or(svc_ms, |cur| cur.min(svc_ms)));
+                    if strictest == Some(0) {
                         break;
                     }
                 }
-                if strictest == 0 {
+                if strictest == Some(0) {
                     break;
                 }
             }
-            strictest
+            strictest.unwrap_or(self.metrics_sync_interval_ms)
         } else {
             self.metrics_sync_interval_ms
         };
@@ -5949,8 +5975,9 @@ mod tests {
             assert_eq!(out.storage_failed, 0);
             assert_eq!(out.metric_position.as_ref().unwrap().sequence, 10);
         }
-        // Two publications for nine requests.
-        assert_eq!(raw_generation(&dir), generation + 2);
+        // Under WAL2, manifest generation stays constant while all 8 followers
+        // share a single grouped WAL2 append + fdatasync and receive sequence 10.
+        assert_eq!(raw_generation(&dir), generation);
         assert_eq!(raw::read_raw(&dir, 0, u64::MAX).records.len(), 10);
         let state = mgr.metric_queue.state.lock().unwrap();
         assert!(!state.leading && state.waiting.is_empty() && state.answers.is_empty());
@@ -6087,14 +6114,15 @@ mod tests {
         cfg.signals.metrics.sync_interval = Some("0s".into());
         let mgr = StreamManager::open(&cfg, None).unwrap();
         let receipt = mgr.ingest_metrics(raw_batch()).metric_position.unwrap();
+        mgr.close_writers();
         drop(mgr);
         let root = dir.join(raw::ROOT);
-        let wal = fs::read_dir(&root)
+        let frame = fs::read_dir(&root)
             .unwrap()
             .flatten()
-            .find(|e| e.file_name().to_string_lossy().starts_with("wal-"))
+            .find(|e| e.file_name().to_string_lossy().starts_with("block-"))
             .unwrap();
-        fs::remove_file(wal.path()).unwrap();
+        fs::remove_file(frame.path()).unwrap();
         let mgr = StreamManager::open(&cfg, None).unwrap();
         let now = now_epoch_ms() * 1_000_000;
         let log = LogRecord {
@@ -7791,6 +7819,114 @@ max_bytes = "256KiB"
         let expected = (threads * batches_per_thread * points_per_batch) as u64;
         assert_eq!(mgr.stats().ingest.metrics_accepted, expected);
         assert_eq!(mgr.stats().storage.write_errors, 0);
+        mgr.close_writers();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn per_stream_sync_interval_override_and_strictest_mixed_batch() {
+        use crate::config::StreamOverrideConfig;
+
+        let dir = std::env::temp_dir().join(format!("vela-sync-override-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut cfg = test_cfg(&dir);
+        // Global default is strict "0s"; stream "slow-svc" overrides to "60s".
+        cfg.signals.metrics.sync_interval = Some("0s".into());
+        cfg.streams.push(StreamOverrideConfig {
+            service: "slow-svc".into(),
+            signal: None,
+            max_age: None,
+            max_bytes: None,
+            sync_interval: Some("60s".into()),
+            seal_idle: None,
+            traces: None,
+        });
+        let mgr = StreamManager::open(&cfg, None).unwrap();
+        let now_ns = now_epoch_ms() * 1_000_000;
+        let mk = |svc: &str, ts: u64| OtlpMetricPoint {
+            service: Arc::from(svc),
+            stream_fingerprint: Arc::from(format!("fp-{svc}")),
+            stream_identity: Arc::default(),
+            name: Arc::from("m_sync"),
+            unit: Arc::from(""),
+            attributes: vela_otlp::Attributes::empty(),
+            start_time_unix_nano: ts,
+            has_explicit_time: true,
+            flags: 0,
+            received_unix_nano: now_ns,
+            time_unix_nano: ts,
+            data: OtlpMetricData::Gauge(Number::int(1)),
+        };
+
+        // Single-service batch for "slow-svc" MUST honor its 60s override (not clamped to global 0s).
+        let r1 = mgr.ingest_metrics(vec![mk("slow-svc", now_ns)]);
+        assert_eq!(r1.accepted, 1);
+        assert_eq!(r1.metric_position.as_ref().map(|p| p.sequence), Some(1));
+        assert!(
+            mgr.raw.lock().unwrap().position().is_none(),
+            "single-service 60s stream must not be forced to global 0s sync"
+        );
+
+        // Mixed-service batch combining "slow-svc" (60s) and "fast-svc" (global 0s)
+        // MUST await the strictest durability class (0s immediate sync).
+        let r2 = mgr.ingest_metrics(vec![
+            mk("slow-svc", now_ns + 1_000),
+            mk("fast-svc", now_ns + 2_000),
+        ]);
+        assert_eq!(r2.accepted, 2);
+        assert_eq!(
+            mgr.raw.lock().unwrap().position().map(|p| p.sequence),
+            Some(3),
+            "mixed batch must sync immediately to strictest participating sync_interval"
+        );
+        mgr.close_writers();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn group_leader_panic_after_reordering_answers_earlier_follower() {
+        let dir =
+            std::env::temp_dir().join(format!("vela-leader-reorder-panic-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mgr = Arc::new(StreamManager::open(&test_cfg(&dir), None).unwrap());
+        let now = now_epoch_ms() * 1_000_000;
+        let writer = mgr.raw.lock().unwrap();
+        let ingest = |mgr: &Arc<StreamManager>, time: u64, panic: bool| {
+            let mgr = Arc::clone(mgr);
+            let losses = if panic {
+                vec![raw::Loss {
+                    source: "test".into(),
+                    cause: "test: panic while leading".into(),
+                    from_ns: 1,
+                    through_ns: 1,
+                    count: 1,
+                }]
+            } else {
+                vec![]
+            };
+            std::thread::spawn(move || mgr.ingest_raw(raw_batch_at(time), losses))
+        };
+        let first = ingest(&mgr, now - 120_000_000_000, false);
+        while !mgr.metric_queue.state.lock().unwrap().leading {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // Leader has LATER timestamp than follower so `sort_by_cached_key` moves follower
+        // to index 0 and leader to index 1. Leader panic MUST still answer index 0 follower!
+        let leader = ingest(&mgr, now - 10_000_000_000, true);
+        wait_for_queue(&mgr, 1);
+        let follower = ingest(&mgr, now - 60_000_000_000, false);
+        wait_for_queue(&mgr, 2);
+        drop(writer);
+
+        assert_eq!(first.join().unwrap().accepted, 1);
+        assert!(leader.join().is_err());
+        let follower_out = follower.join().unwrap();
+        assert!(follower_out.nonretryable_storage_failure);
+        assert!(!follower_out.retryable_storage_failure);
+        assert!(
+            vela_query::exec::MAX_EXEC_RESPONSE_BYTES
+                >= vela_core::protocol::HARD_MAX_RESULT_BYTES as usize + 64 * 1024
+        );
         mgr.close_writers();
         let _ = fs::remove_dir_all(&dir);
     }

@@ -48,7 +48,7 @@ fn capable(query: &QueryV1, hello: &Value) -> Result<()> {
     Ok(())
 }
 pub const MAX_EXEC_REQUEST_BYTES: usize = 65_536;
-pub const MAX_EXEC_RESPONSE_BYTES: usize = 512 * 1024;
+pub const MAX_EXEC_RESPONSE_BYTES: usize = HARD_MAX_RESULT_BYTES as usize + 256 * 1024;
 
 pub const ALL_SUPPORTED_OPS: &[&str] = &[
     "status",

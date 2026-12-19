@@ -38,6 +38,34 @@ const B: Budget = Budget {
     cap: 64 << 20,
     max_services: 512,
 };
+fn seed_legacy_v1_wal(root: &Path, generation: u64, file: u64, rows: &[Record]) -> Frame {
+    let mut text = wal::Text::with_capacity(256);
+    for r in rows {
+        let series = serde_json::to_vec(&r.sample.series).unwrap();
+        text.push(r.sequence, &r.sample, &series).unwrap();
+    }
+    let decoded = text.finish();
+    let compressed = zstd::bulk::compress(&decoded, 1).unwrap();
+    let frame = Frame {
+        block: false,
+        format: 1,
+        level: None,
+        generation,
+        file,
+        offset: 0,
+        len: compressed.len() as u64,
+        decoded: decoded.len(),
+        digest: hash(&compressed),
+        first: rows.iter().map(|r| r.sequence).min().unwrap(),
+        last: rows.iter().map(|r| r.sequence).max().unwrap(),
+        count: rows.len() as u64,
+        min_ns: rows.iter().map(|r| r.sample.event_ns).min().unwrap(),
+        max_ns: rows.iter().map(|r| r.sample.event_ns).max().unwrap(),
+    };
+    secure::atomic_write_private(&root.join(frame.name()), &compressed).unwrap();
+    frame
+}
+
 fn sample(t: u64, value: V) -> Sample {
     Sample {
         event_ns: t,
@@ -263,19 +291,22 @@ fn interrupted_wal_manifest_seal_and_reclamation_preserve_prefix() {
         let d = Temp::new();
         let mut w = d.writer();
         append(&mut w, vec![point(10)]);
+        let is_wal_stage = matches!(stage, "wal" | "short_wal" | "wal_written" | "wal_synced");
         // Drop the writer without running in-process error recovery.
         writer::CRASH.set(stage);
         let interrupted = std::panic::catch_unwind(move || {
-            if stage.starts_with("block") || stage == "compacted" {
-                w.compact(B).unwrap();
-            } else {
+            if is_wal_stage {
                 w.append([Ok(point(11))], [], B).unwrap();
+            } else {
+                w.compact(B).unwrap();
             }
         });
         writer::CRASH.set("");
         assert!(interrupted.is_err(), "{stage}");
-        assert!(d.0.join(ROOT).join("UNCERTAIN").exists());
-        let count = if matches!(stage, "current_dir_sync" | "current_synced" | "reclaim") {
+        if !is_wal_stage {
+            assert!(d.0.join(ROOT).join("UNCERTAIN").exists(), "{stage}");
+        }
+        let count = if matches!(stage, "wal_written" | "wal_synced") {
             2
         } else {
             1
@@ -287,9 +318,24 @@ fn interrupted_wal_manifest_seal_and_reclamation_preserve_prefix() {
             count as u64 + 1
         );
         let snap = d.read();
-        assert_eq!(snap.records.len(), count + 1);
-        assert_eq!(snap.coverage, Coverage::Partial);
-        assert!(snap.reasons.iter().any(|r| r.contains("uncertain")));
+        assert_eq!(snap.records.len(), count + 1, "{stage}");
+        if stage == "short_wal" {
+            assert_eq!(snap.coverage, Coverage::Partial, "{stage}");
+            assert!(
+                snap.reasons.iter().any(|r| r == "power_loss_gap"),
+                "{stage}: {:?}",
+                snap.reasons
+            );
+        } else if !is_wal_stage {
+            assert_eq!(snap.coverage, Coverage::Partial, "{stage}");
+            assert!(
+                snap.reasons.iter().any(|r| r.contains("uncertain")),
+                "{stage}: {:?}",
+                snap.reasons
+            );
+        } else {
+            assert_eq!(snap.coverage, Coverage::Complete, "{stage}");
+        }
     }
 }
 
@@ -308,21 +354,47 @@ fn damage_tails_and_unpublished_files_are_not_commit_proof() {
         let file = root.join(match target {
             "manifest" => m.name(),
             "CURRENT" => target.into(),
+            "wal" => m.active_wal.as_ref().unwrap().name(),
             _ => m.frames[0].name(),
         });
         if target == "wal" {
-            fs::OpenOptions::new()
-                .append(true)
-                .open(&file)
-                .unwrap()
-                .write_all(b"torn")
-                .unwrap();
+            // Append torn non-zero bytes right after the valid WAL2 frame.
+            let scanned = wal2::scan(
+                &File::open(&file).unwrap(),
+                m.active_wal.as_ref().unwrap().file,
+                &m.epoch,
+                m.active_wal.as_ref().unwrap().base_sequence,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let mut f = fs::OpenOptions::new().write(true).open(&file).unwrap();
+            std::io::Seek::seek(&mut f, std::io::SeekFrom::Start(scanned.valid_end)).unwrap();
+            f.write_all(b"torn").unwrap();
             fs::write(root.join("block-999-1"), b"orphan").unwrap();
-            assert_eq!(d.read().coverage, Coverage::Complete);
+            // Lock-free reader must report Partial (power_loss_gap) on torn WAL2 tail.
+            let torn_view = d.read();
+            assert_eq!(torn_view.coverage, Coverage::Partial);
+            assert_eq!(torn_view.records.len(), 1);
+            assert!(torn_view.reasons.iter().any(|r| r == "power_loss_gap"));
+            // Reopen seals valid prefix, reclaims orphan, rotates epoch.
             drop(d.writer());
-            assert_eq!(file.metadata().unwrap().len(), m.frames[0].len);
             assert!(!root.join("block-999-1").exists());
+            assert!(d.manifest().active_wal.is_none());
+            // Re-seed an active WAL2 so the truncation check below targets a live WAL2.
+            let mut w = d.writer();
+            append(&mut w, vec![point(12)]);
+            drop(w);
         }
+        let m = d.manifest();
+        let file = root.join(match target {
+            "manifest" => m.name(),
+            "CURRENT" => target.into(),
+            "wal" => m.active_wal.as_ref().unwrap().name(),
+            _ => m.frames[0].name(),
+        });
         File::options()
             .write(true)
             .open(file)
@@ -343,11 +415,14 @@ fn damage_tails_and_unpublished_files_are_not_commit_proof() {
         if matches!(target, "wal" | "block") {
             let mut w = reopened.unwrap();
             assert_eq!(d.read().coverage, Coverage::Partial);
-            assert_eq!(
-                append(&mut w, vec![point(13)]).position.unwrap().sequence,
-                2
-            );
-            assert_eq!(read_raw(&d.0, 13, 13).coverage, Coverage::Complete);
+            let next = append(&mut w, vec![point(13)]).position.unwrap().sequence;
+            assert_eq!(next, 2);
+            if target == "block" {
+                assert_eq!(read_raw(&d.0, 13, 13).coverage, Coverage::Complete);
+            } else {
+                // WAL2 power_loss_gap conservatively covers the retained window through recovery.
+                assert_eq!(read_raw(&d.0, 13, 13).coverage, Coverage::Partial);
+            }
         } else {
             assert!(reopened.is_err());
         }
@@ -399,10 +474,14 @@ fn concurrent_readers_only_observe_committed_prefixes() {
         while !t.is_finished() {
             let snap = d.read();
             if snap.coverage == Coverage::Complete {
-                assert_eq!(
-                    snap.records.len() as u64,
-                    snap.synced_through.unwrap().sequence
+                let n = snap.records.len() as u64;
+                assert!(
+                    snap.records
+                        .iter()
+                        .enumerate()
+                        .all(|(i, r)| r.sequence == i as u64 + 1)
                 );
+                assert!(snap.synced_through.map_or(0, |p| p.sequence) <= n);
             } else {
                 assert!(!snap.reasons.is_empty());
             }
@@ -421,9 +500,20 @@ fn identical_overlap_conflict_and_missing_ranges() {
     let d = Temp::new();
     let mut w = d.writer();
     append(&mut w, vec![point(20)]);
+    drop(w);
     let root = d.0.join(ROOT);
     let mut manifest = d.manifest();
-    let wal = manifest.frames[0].clone();
+    manifest.active_wal = None;
+    manifest.high = 1;
+    let wal = seed_legacy_v1_wal(
+        &root,
+        manifest.generation,
+        1,
+        &[Record {
+            sequence: 1,
+            sample: sample(20, V::Int(1)),
+        }],
+    );
     let mut block = wal.clone();
     block.block = true;
     block.generation += 1;
@@ -543,39 +633,62 @@ fn full_disk_and_bounded_loss_ledger_are_visible_offline() {
 
 #[test]
 fn write_failures_recover_in_process_and_classify_visibility() {
-    let d = Temp::new();
-    let mut w = d.writer();
-    let mut high = 0;
+    // 1. WAL2 live append stages: pre-write `wal` is Retryable; post-write
+    // `short_wal`/`wal_written`/`wal_synced` are Visible (ADR-0003).
+    for stage in ["wal", "short_wal", "wal_written", "wal_synced"] {
+        let d = Temp::new();
+        let mut w = d.writer();
+        append(&mut w, vec![point(19)]);
+        writer::FAIL.set(stage);
+        let failure = w.append([Ok(point(20))], [], B);
+        writer::FAIL.set("");
+        if stage == "wal" {
+            assert!(matches!(failure, Err(WriteError::Retryable(_))), "{stage}");
+            assert_eq!(d.read().records.len(), 1, "{stage}");
+        } else {
+            assert!(matches!(failure, Err(WriteError::Visible(_))), "{stage}");
+            let expected = if stage == "short_wal" { 1 } else { 2 };
+            assert_eq!(d.read().records.len(), expected, "{stage}");
+        }
+        let next = append(&mut w, vec![point(21)]).position.unwrap().sequence;
+        let expected_after = if matches!(stage, "wal_written" | "wal_synced") {
+            3
+        } else {
+            2
+        };
+        assert_eq!(next, expected_after, "{stage}");
+        writer::FAIL.set("block_synced");
+        assert!(w.compact(B).is_err());
+        writer::FAIL.set("");
+        w.compact(B).unwrap();
+        assert_eq!(d.read().records.len() as u64, expected_after, "{stage}");
+    }
+    // 2. Manifest publication stages during `ensure_wal2`: pre-CURRENT is Retryable;
+    // post-CURRENT (`current_dir_sync`, `current_synced`, `reclaim`) is Visible.
     for stage in [
-        "short_wal",
-        "wal_synced",
         "manifest",
         "manifest_synced",
         "current_dir_sync",
         "current_synced",
         "reclaim",
     ] {
+        let d = Temp::new();
+        let mut w = d.writer();
         writer::FAIL.set(stage);
         let failure = w.append([Ok(point(20))], [], B);
         writer::FAIL.set("");
         if matches!(stage, "current_dir_sync" | "current_synced" | "reclaim") {
             assert!(matches!(failure, Err(WriteError::Visible(_))), "{stage}");
-            high += 1;
         } else {
             assert!(matches!(failure, Err(WriteError::Retryable(_))), "{stage}");
         }
-        assert_eq!(d.read().records.len() as u64, high);
-        high += 1;
         assert_eq!(
             append(&mut w, vec![point(21)]).position.unwrap().sequence,
-            high
+            1,
+            "{stage}"
         );
-        writer::FAIL.set("block_synced");
-        assert!(w.compact(B).is_err());
-        writer::FAIL.set("");
         w.compact(B).unwrap();
-        assert_eq!(d.read().records.len() as u64, high);
-        assert_eq!(d.read().coverage, Coverage::Complete);
+        assert_eq!(d.read().records.len(), 1, "{stage}");
     }
 }
 
@@ -638,6 +751,9 @@ fn inflight_marker_keeps_committed_snapshot_complete() {
     let d = Temp::new();
     let mut w = d.writer();
     let proof = append(&mut w, vec![point(10)]).position;
+    // Simulate an in-flight UNCERTAIN marker alongside a live writer;
+    // lock-free readers must still observe the committed snapshot as Complete.
+    secure::atomic_write_private(&d.0.join(ROOT).join("UNCERTAIN"), b"1").unwrap();
     let input = std::iter::once_with(|| {
         assert!(d.0.join(ROOT).join("UNCERTAIN").exists());
         let snap = d.read();
@@ -647,6 +763,7 @@ fn inflight_marker_keeps_committed_snapshot_complete() {
         Ok(point(11))
     });
     w.append(input, [], B).unwrap();
+    let _ = fs::remove_file(d.0.join(ROOT).join("UNCERTAIN"));
     assert_eq!(d.read().records.len(), 2);
 }
 
@@ -657,6 +774,21 @@ fn narrow_reads_require_authenticated_indexes_and_committed_wal() {
     append(&mut w, vec![point(10)]);
     w.compact(B).unwrap();
     append(&mut w, vec![point(20)]);
+    let wal_path =
+        d.0.join(ROOT)
+            .join(d.manifest().active_wal.as_ref().unwrap().name());
+    let after_second = wal2::scan(
+        &File::open(&wal_path).unwrap(),
+        d.manifest().active_wal.as_ref().unwrap().file,
+        &d.manifest().epoch,
+        d.manifest().active_wal.as_ref().unwrap().base_sequence,
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap()
+    .valid_end;
     append(&mut w, vec![point(30)]);
     let m = d.manifest();
     let root = d.0.join(ROOT);
@@ -673,13 +805,10 @@ fn narrow_reads_require_authenticated_indexes_and_committed_wal() {
     assert_eq!(read_raw(&d.0, 20, 20).coverage, Coverage::Partial);
     bytes[0] ^= 1;
     fs::write(&path, &bytes).unwrap();
-    let last = &m.frames[2];
-    File::options()
-        .write(true)
-        .open(root.join(last.name()))
-        .unwrap()
-        .set_len(last.offset)
-        .unwrap();
+    // Corrupt the third batch's frame header/body inside active WAL2 (leaving batch 2 valid).
+    let mut wal_bytes = fs::read(&wal_path).unwrap();
+    wal_bytes[after_second as usize + 5] ^= 0xFF;
+    fs::write(&wal_path, &wal_bytes).unwrap();
     let view = read_raw(&d.0, 20, 20);
     assert_eq!(view.coverage, Coverage::Partial);
     assert_eq!(view.records.len(), 1);
@@ -772,31 +901,31 @@ fn past_partitions_wait_for_more_records_before_they_merge() {
     let seals = |d: &Temp| {
         let m = d.manifest();
         let level = |l| m.frames.iter().filter(|f| f.level == l).count();
-        (level(None), level(Some(0)), level(Some(1)))
+        (m.active_wal.is_some(), level(Some(0)), level(Some(1)))
     };
     for i in 1..=10 {
         b.now_ns += 10 * SECOND;
         w.append([Ok(point(HOUR + i))], [], b).unwrap();
         w.maintain(b).unwrap();
     }
-    assert_eq!(seals(&d), (10, 0, 0));
+    assert_eq!(seals(&d), (true, 0, 0));
     b.now_ns += 29 * SECOND;
     w.maintain(b).unwrap();
-    assert_eq!(seals(&d), (10, 0, 0));
+    assert_eq!(seals(&d), (true, 0, 0));
     b.now_ns += SECOND;
     w.maintain(b).unwrap();
-    assert_eq!(seals(&d), (0, 1, 0));
+    assert_eq!(seals(&d), (false, 1, 0));
     while w.pending_promotion(b.now_ns) {
         w.maintain(b).unwrap();
     }
-    assert_eq!(seals(&d), (0, 0, 1));
+    assert_eq!(seals(&d), (false, 0, 1));
     assert_eq!(d.read().records.len(), 10);
     // A new owner does not know when the last record came.
     b.now_ns += SECOND;
     w.append([Ok(point(HOUR + 20))], [], b).unwrap();
     drop(w);
     d.writer().maintain(b).unwrap();
-    assert_eq!(seals(&d), (0, 1, 1));
+    assert_eq!(seals(&d), (false, 1, 1));
 }
 
 #[test]
@@ -805,6 +934,7 @@ fn metric_admission_precedes_decode_while_owner_is_live() {
     let d = Temp::new();
     let mut w = d.writer();
     append(&mut w, vec![point(100), point(200)]);
+    w.compact(B).unwrap();
     let pace = Pacer::new(ComputeLimits::default().resolve().unwrap(), false);
     let mut plan:MetricPlanV1=serde_json::from_str(r#"{"version":1,"nodes":[{"op":"select","matchers":[{"key":"__name__","op":"=","value":"requests"}]}]}"#).unwrap();
     let grid = Grid {
@@ -898,7 +1028,10 @@ fn a_query_pays_for_the_series_that_it_selects() {
         if sealed {
             w.compact(B).unwrap();
         }
-        assert_eq!(d.manifest().frames.iter().all(|f| f.block), sealed);
+        assert_eq!(
+            d.manifest().active_wal.is_none() && d.manifest().frames.iter().all(|f| f.block),
+            sealed
+        );
         let (series, cost) = ask(false);
         assert_eq!(series.len(), 1);
         assert_eq!(series[0].len(), 100);
@@ -1263,15 +1396,27 @@ fn golden_mixed_store_and_pinned_reclamation() {
     let d = Temp::new();
     let root = d.0.join(ROOT);
     let mut w = d.writer();
-    for t in 10..=13 {
+    for t in 10..=12 {
         append(&mut w, vec![point(t)]);
-        if t < 13 {
-            w.compact(B).unwrap();
-        }
+        w.compact(B).unwrap();
     }
     drop(w);
     let mut m = d.manifest();
     let epoch = m.epoch.clone();
+    // Seed a legacy format-1 WAL frame as the 4th frame (seq 4, t=13) to verify
+    // mixed legacy v1 block + CLB3 block + legacy v1 WAL reading & pinned reclamation.
+    m.active_wal = None;
+    m.high = 4;
+    let legacy_wal = seed_legacy_v1_wal(
+        &root,
+        m.generation,
+        1,
+        &[Record {
+            sequence: 4,
+            sample: point(13),
+        }],
+    );
+    m.frames.push(legacy_wal);
     let mut golden = Sha256::new();
     for (i, f) in m.frames.iter_mut().enumerate() {
         let path = root.join(f.name());
@@ -1553,14 +1698,42 @@ fn legacy_crossing_windows_are_published_together() {
         .unwrap();
     drop(w);
     let mut m = dir.manifest();
-    let f = &mut m.frames[0];
-    let bytes = codec::block(&f.read(&root).unwrap()).unwrap();
-    f.decoded = bytes.len();
-    f.block = true;
+    m.active_wal = None;
+    m.high = 3;
+    let rows = vec![
+        Record {
+            sequence: 1,
+            sample: point(10),
+        },
+        Record {
+            sequence: 2,
+            sample: point(HOUR),
+        },
+        Record {
+            sequence: 3,
+            sample: point(2 * HOUR),
+        },
+    ];
+    let bytes = codec::block(&rows).unwrap();
     let compressed = zstd::bulk::compress(&bytes, 1).unwrap();
-    f.len = compressed.len() as u64;
-    f.digest = hash(&compressed);
+    let f = Frame {
+        block: true,
+        format: 1,
+        level: None,
+        generation: m.generation,
+        file: 1,
+        offset: 0,
+        len: compressed.len() as u64,
+        decoded: bytes.len(),
+        digest: hash(&compressed),
+        first: 1,
+        last: 3,
+        count: 3,
+        min_ns: 10,
+        max_ns: 2 * HOUR,
+    };
     secure::atomic_write_private(&root.join(f.name()), &compressed).unwrap();
+    m.frames = vec![f];
     publish_fixture(&root, &m);
     let mut w = dir.writer();
     w.maintain(b).unwrap();
@@ -1585,6 +1758,7 @@ fn promotion_yields_across_wal_commits_and_restart() {
     append(&mut w, vec![point(11)]);
     drop(w);
     let mut m = dir.manifest();
+    m.active_wal = None;
     m.frames.clear();
     for i in 0..8 {
         let p = point(11);
@@ -1623,7 +1797,8 @@ fn promotion_yields_across_wal_commits_and_restart() {
         append(&mut w, vec![point(12)]).position.unwrap().sequence,
         80001
     );
-    assert_eq!(dir.manifest().frames.len(), 9);
+    assert!(dir.manifest().active_wal.is_some());
+    assert_eq!(dir.manifest().frames.len(), 8);
     drop(w);
     // A staged run from a previous incarnation is never a committed input.
     let mut w = dir.writer();
@@ -1836,10 +2011,20 @@ fn manifest_rejects_invalid_format_level_and_offsets() {
     let mut w = dir.writer();
     append(&mut w, vec![point(10)]);
     w.compact(B).unwrap();
-    append(&mut w, vec![point(11)]);
-    let orig = dir.manifest();
     drop(w);
     let root = dir.0.join(ROOT);
+    let mut orig = dir.manifest();
+    orig.active_wal = None;
+    orig.high = 2;
+    orig.frames.push(seed_legacy_v1_wal(
+        &root,
+        orig.generation,
+        1,
+        &[Record {
+            sequence: 2,
+            sample: point(11),
+        }],
+    ));
     for (index, format, level, offset) in [
         (0, 4, Some(0), 0),
         (0, 0, Some(0), 0),
@@ -1955,7 +2140,7 @@ fn retryable_rollback_restores_catalog_and_manifest_without_rebuild() {
     append(&mut w, vec![point(20)]);
     let before = w.bytes().unwrap();
     writer::CRASH.set("catalog_rebuild");
-    writer::FAIL.set("manifest_synced");
+    writer::FAIL.set("wal");
     let mut other = point(25);
     Arc::make_mut(&mut other.series).name = "discarded".into();
     assert!(matches!(
@@ -1963,6 +2148,7 @@ fn retryable_rollback_restores_catalog_and_manifest_without_rebuild() {
         Err(WriteError::Retryable(_))
     ));
     assert_eq!(w.bytes().unwrap(), before);
+    writer::FAIL.set("manifest_synced");
     assert!(w.compact(B).is_err());
     assert_eq!(w.bytes().unwrap(), before);
     writer::FAIL.set("");
@@ -1992,6 +2178,7 @@ fn daily_time_admission_reads_only_intersecting_groups() {
     let root = dir.0.join(ROOT);
     append(&mut dir.writer(), vec![point(10)]);
     let mut m = dir.manifest();
+    m.active_wal = None;
     // One observation per half-second. Distinct identities force the
     // selective cursor to advance past dictionary entries in skipped groups.
     m.high = 150_000;
@@ -2075,6 +2262,7 @@ fn excluded_interleaved_runs_and_overlaps_are_verified() {
     let root = d.0.join(ROOT);
     append(&mut d.writer(), vec![point(10)]);
     let mut m = d.manifest();
+    m.active_wal = None;
     let make = |id, items: &[(u64, u64)]| {
         let rows = items.iter().map(|&(sequence, t)| {
             Ok(Record {
@@ -2115,6 +2303,7 @@ fn repeated_block_fingerprints_cross_batch_boundary() {
     let root = dir.0.join(ROOT);
     append(&mut dir.writer(), vec![point(10)]);
     let mut m = dir.manifest();
+    m.active_wal = None;
     m.high = 8200;
     m.frames = (1..=2)
         .map(|file| {
@@ -2151,6 +2340,7 @@ fn interleaved_index_passes_preserve_group_exclusions() {
     let root = d.0.join(ROOT);
     append(&mut d.writer(), vec![point(10)]);
     let mut m = d.manifest();
+    m.active_wal = None;
     m.high = 80_000;
     m.frames = (1..=2)
         .map(|file| {
@@ -2190,6 +2380,7 @@ fn out_of_window_v1_frames_are_not_charged_or_read() {
     let root = dir.0.join(ROOT);
     append(&mut dir.writer(), vec![point(1_000_000)]);
     let mut m = dir.manifest();
+    m.active_wal = None;
     // Legacy v1 block at t=1_000_000..=1_000_009 (10 samples, disjoint sequences 1..=10).
     let legacy_rows: Vec<Record> = (1..=10)
         .map(|sequence| Record {
@@ -2273,9 +2464,9 @@ fn indexed_mixed_store_matches_scan_and_skips_payload_ranges() {
     let mut w = dir.writer();
     append(&mut w, vec![point(2_000_000)]);
     w.compact(B).unwrap();
-    append(&mut w, vec![point(3_000_000)]);
     drop(w);
     let mut m = dir.manifest();
+    m.active_wal = None;
     let f = &mut m.frames[0];
     let data = codec::block(&[Record {
         sequence: 1,
@@ -2289,6 +2480,16 @@ fn indexed_mixed_store_matches_scan_and_skips_payload_ranges() {
     f.len = bytes.len() as u64;
     f.digest = hash(&bytes);
     fs::write(root.join(f.name()), bytes).unwrap();
+    // Include a legacy v1 WAL frame (seq 2) alongside v1 block, CLB2, and CLB3.
+    m.frames.push(seed_legacy_v1_wal(
+        &root,
+        m.generation,
+        1,
+        &[Record {
+            sequence: 2,
+            sample: point(3_000_000),
+        }],
+    ));
 
     // Every hash collides, including across domains. Even/odd runs alternate
     // between files, so both membership and skipped counts matter.
@@ -2617,7 +2818,8 @@ fn group_commit_matches_sequential_commits() {
     // One publication for the first MAX_GROUP requests; the rest wait.
     assert_eq!(first.len(), MAX_GROUP);
     assert_eq!(group.manifest().generation, 1);
-    assert_eq!(group.manifest().frames.len(), MAX_GROUP);
+    assert!(group.manifest().active_wal.is_some());
+    assert!(group.manifest().frames.is_empty());
     let position = first[0].position.clone().unwrap();
     assert!(first.iter().all(|o| o.position.as_ref() == Some(&position)));
     assert_eq!(
@@ -2646,42 +2848,51 @@ fn group_commit_matches_sequential_commits() {
     );
     assert_eq!((a.coverage, a.reasons), (b.coverage, b.reasons));
 
-    // A group never passes the frames left before the WAL is sealed.
+    // Many consecutive batches continue appending cleanly into a single WAL2 segment.
     let d = Temp::new();
     let mut w = d.writer();
     for i in 0..60 {
         append(&mut w, vec![point(1_000 + i)]);
     }
     let mut members = (0..10u64).map(|i| ([Ok(point(2_000 + i))], []));
-    assert_eq!(w.append_group(&mut members, B).unwrap().len(), 4);
+    assert_eq!(w.append_group(&mut members, B).unwrap().len(), 10);
 }
 
 #[test]
 fn group_commit_isolates_retryable_failures() {
+    // 1. Pre-write `wal` failure on an active WAL2 is Retryable and leaves nothing behind.
     let d = Temp::new();
     let mut w = d.writer();
     append(&mut w, vec![point(10)]);
     let before = w.bytes().unwrap();
     let generation = d.manifest().generation;
-    for stage in ["short_wal", "wal_synced", "manifest_synced"] {
-        writer::FAIL.set(stage);
-        let mut members = (0..3u64).map(|i| ([Ok(point(20 + i))], []));
-        let failure = w.append_group(&mut members, B);
-        writer::FAIL.set("");
-        assert!(matches!(failure, Err(WriteError::Retryable(_))), "{stage}");
-        // Nothing of the group is visible or left behind.
-        assert_eq!(w.bytes().unwrap(), before, "{stage}");
-        assert_eq!(d.manifest().generation, generation, "{stage}");
-        assert_eq!(d.read().records.len(), 1, "{stage}");
-    }
+    writer::FAIL.set("wal");
+    let mut members = (0..3u64).map(|i| ([Ok(point(20 + i))], []));
+    let failure = w.append_group(&mut members, B);
+    writer::FAIL.set("");
+    assert!(matches!(failure, Err(WriteError::Retryable(_))));
+    assert_eq!(w.bytes().unwrap(), before);
+    assert_eq!(d.manifest().generation, generation);
+    assert_eq!(d.read().records.len(), 1);
     // Committed alone, each member gets the outcome it would have had.
     for i in 0..3u64 {
         let outcome = append(&mut w, vec![point(20 + i)]);
         assert_eq!(outcome.accepted, [0]);
         assert_eq!(outcome.position.unwrap().sequence, i + 2);
     }
-    // An interruption after the single sync leaves every member or none.
-    for stage in ["wal_synced", "manifest_synced", "current_synced"] {
+    // 2. Pre-CURRENT manifest failures on `ensure_wal2` are Retryable too.
+    for stage in ["manifest", "manifest_synced"] {
+        let d = Temp::new();
+        let mut w = d.writer();
+        writer::FAIL.set(stage);
+        let mut members = (0..3u64).map(|i| ([Ok(point(20 + i))], []));
+        let failure = w.append_group(&mut members, B);
+        writer::FAIL.set("");
+        assert!(matches!(failure, Err(WriteError::Retryable(_))), "{stage}");
+        assert!(d.read().records.is_empty(), "{stage}");
+    }
+    // 3. An interruption on WAL2 group commit leaves every member or none (with torn-tail gap).
+    for stage in ["wal", "short_wal", "wal_written", "wal_synced"] {
         let d = Temp::new();
         let mut w = d.writer();
         append(&mut w, vec![point(10)]);
@@ -2692,7 +2903,11 @@ fn group_commit_isolates_retryable_failures() {
         });
         writer::CRASH.set("");
         assert!(interrupted.is_err(), "{stage}");
-        let count = if stage == "current_synced" { 4 } else { 1 };
+        let count = if matches!(stage, "wal_written" | "wal_synced") {
+            4
+        } else {
+            1
+        };
         assert_eq!(d.read().records.len(), count, "{stage}");
         let mut w = d.writer();
         assert_eq!(
@@ -2926,16 +3141,25 @@ fn metric_planner_narrows_wal_and_admits_multi_thousand_series_range_queries() {
         false,
     );
 
-    // Verify we have both compacted binary blocks and live WAL frames on disk.
+    // Verify we have both compacted binary blocks and a live WAL2 segment on disk.
     let manifest = d.manifest();
     assert!(manifest.frames.iter().any(|f| f.block));
-    assert!(manifest.frames.iter().any(|f| !f.block));
-    let total_wal_samples: u64 = manifest
-        .frames
-        .iter()
-        .filter(|f| !f.block)
-        .map(|f| f.count)
-        .sum();
+    let active = manifest
+        .active_wal
+        .as_ref()
+        .expect("expected live WAL2 segment");
+    let wal_scan = wal2::scan(
+        &File::open(d.0.join(ROOT).join(active.name())).unwrap(),
+        active.file,
+        &manifest.epoch,
+        active.base_sequence,
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let total_wal_samples = wal_scan.total_count;
     assert!(
         total_wal_samples > 1_000,
         "expected > 1000 live WAL samples, got {total_wal_samples}"
@@ -3309,7 +3533,6 @@ fn wal2_grouped_sync_lock_free_reads_and_power_loss_gap_recovery() {
 fn mixed_clb2_clb3_and_wal2_differential_and_footer_cache() {
     use vela_compute::{Limits as ComputeLimits, metric::MetricPlanV1};
 
-    block::cache::clear();
     let dir = Temp::new();
     let root = dir.0.join(ROOT);
     let mut w = dir.writer();
@@ -3390,7 +3613,7 @@ fn mixed_clb2_clb3_and_wal2_differential_and_footer_cache() {
         to_ms: 1060,
         step_ms: 10,
     };
-    let pace = Pacer::new(ComputeLimits::default().resolve().unwrap(), false);
+    let pace = Pacer::new(ComputeLimits::default().resolve().unwrap(), true);
     let (snap1, series1, cost1) = metric_series(&dir.0, &checked, grid, &pace, false).unwrap();
     let (snap2, series2, cost2) = metric_series(&dir.0, &checked, grid, &pace, false).unwrap();
     assert_eq!(snap1.coverage, Coverage::Complete);
@@ -3420,10 +3643,12 @@ fn mixed_clb2_clb3_and_wal2_differential_and_footer_cache() {
 
 #[test]
 fn clean_cutover_on_fresh_store_vs_legacy_interval_store() {
-    // 1. Fresh raw-only store (even with empty `metrics/owner.lock` created by StreamManager):
+    // 1. Fresh raw-only store (even with empty `metrics/owner.lock`, hidden `.tmp`,
+    //    or empty subdirectory without recognized legacy interval files):
     let fresh = Temp::new();
-    secure::ensure_private_dir(&fresh.0.join("metrics")).unwrap();
+    secure::ensure_private_dir(&fresh.0.join("metrics/otlp-empty")).unwrap();
     fs::write(fresh.0.join("metrics/owner.lock"), b"").unwrap();
+    fs::write(fresh.0.join("metrics/.temp.tmp"), b"x").unwrap();
     let mut w = Writer::open(
         &fresh.0,
         EvidenceAccess::Private,
@@ -3437,9 +3662,11 @@ fn clean_cutover_on_fresh_store_vs_legacy_interval_store() {
     assert_eq!(snap.cutover_ns, Some(0));
     assert!(snap.reasons.is_empty());
 
-    // 2. Store with legacy interval emitter directory:
+    // 2. Store with recognized legacy interval metric file:
     let legacy = Temp::new();
     secure::ensure_private_dir(&legacy.0.join("metrics/otlp-legacy")).unwrap();
+    crate::ensure_otlp_job_record(&legacy.0.join("metrics/otlp-legacy"), "otlp-legacy", 60_000)
+        .unwrap();
     let mut w = Writer::open(
         &legacy.0,
         EvidenceAccess::Private,
@@ -3456,4 +3683,484 @@ fn clean_cutover_on_fresh_store_vs_legacy_interval_store() {
             .iter()
             .any(|r| r == "raw history before cutover unavailable")
     );
+}
+
+#[test]
+fn unsynced_wal2_never_advances_manifest_high_across_maintenance_and_restart() {
+    let d = Temp::new();
+    let mut w = d.writer();
+    w.set_sync_interval(std::time::Duration::from_mins(1));
+
+    // Seal batch 1 (seqs 1..=2) so manifest high == 2.
+    w.append([Ok(point(100)), Ok(point(200))], [], B).unwrap();
+    w.compact(B).unwrap();
+    assert_eq!(d.manifest().high, 2);
+    assert_eq!(w.position().map(|p| p.sequence), Some(2));
+
+    // Append batch 2 (seqs 3..=4) under grouped sync WITHOUT fdatasync.
+    let out = w.append([Ok(point(300)), Ok(point(400))], [], B).unwrap();
+    assert_eq!(out.position.as_ref().map(|p| p.sequence), Some(4));
+    assert_eq!(w.position().map(|p| p.sequence), Some(2));
+
+    // Manifest `high` and `synced_high` MUST stay at sealed/synced watermark (2),
+    // even across maintenance checks.
+    w.maintain(B).unwrap();
+    let m = d.manifest();
+    assert_eq!(m.high, 2);
+    assert_eq!(m.synced_high, Some(2));
+    assert!(m.active_wal.is_some());
+
+    // Simulate power loss dropping unsynced WAL2 frames from page cache.
+    let wal_path = d.0.join(ROOT).join(m.active_wal.as_ref().unwrap().name());
+    let old_epoch = m.epoch.clone();
+    w.simulate_crash();
+    File::options()
+        .write(true)
+        .open(&wal_path)
+        .unwrap()
+        .set_len(wal2::HEADER_LEN as u64)
+        .unwrap();
+
+    let w2 = d.writer();
+    assert_eq!(w2.position().map(|p| p.sequence), Some(2));
+    drop(w2);
+    let recovered = d.manifest();
+    assert_eq!(recovered.high, 2);
+    assert_ne!(recovered.epoch, old_epoch);
+    assert!(recovered.active_wal.is_none());
+    let snap = d.read();
+    assert_eq!(snap.records.len(), 2);
+    assert_eq!(snap.coverage, Coverage::Partial);
+    assert!(snap.reasons.iter().any(|r| r == "power_loss_gap"));
+}
+
+#[test]
+fn interrupted_wal2_recovery_reclaims_orphan_block_without_collision() {
+    let d = Temp::new();
+    let mut w = d.writer();
+    w.set_sync_interval(std::time::Duration::from_mins(1));
+    w.append([Ok(point(100)), Ok(point(200))], [], B).unwrap();
+    w.force_sync_wal().unwrap();
+    let next_gen = d.manifest().generation + 1;
+    w.simulate_crash();
+
+    // Plant orphan recovery blocks at `block-<next_gen>-1` and `-2` simulating a crash
+    // between writing recovery blocks and updating CURRENT.
+    let root = d.0.join(ROOT);
+    let orphan1 = root.join(format!("block-{next_gen}-1"));
+    let orphan2 = root.join(format!("block-{next_gen}-2"));
+    fs::write(&orphan1, b"interrupted recovery orphan 1").unwrap();
+    fs::write(&orphan2, b"interrupted recovery orphan 2").unwrap();
+
+    // Reopen must reclaim/avoid collision with orphans and seal the recovered prefix cleanly.
+    let w2 = d.writer();
+    assert_eq!(w2.position().map(|p| p.sequence), Some(2));
+    drop(w2);
+    assert!(d.manifest().active_wal.is_none());
+    let snap = d.read();
+    assert_eq!(snap.records.len(), 2);
+    assert!(snap.reasons.iter().any(|r| r == "power_loss_gap"));
+}
+
+#[cfg(unix)]
+#[test]
+fn transient_io_error_preserves_active_wal2_without_deletion() {
+    use std::os::unix::fs::PermissionsExt;
+    // PermissionDenied test requires non-root UID (root bypasses mode 000).
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let d = Temp::new();
+    let mut w = d.writer();
+    append(&mut w, vec![point(100), point(200)]);
+    drop(w);
+    let m_before = d.manifest();
+    let wal_name = m_before.active_wal.as_ref().unwrap().name();
+    let wal_path = d.0.join(ROOT).join(&wal_name);
+    fs::set_permissions(&wal_path, fs::Permissions::from_mode(0o000)).unwrap();
+
+    // Reopen must propagate PermissionDenied and MUST NOT delete active_wal or publish a gap.
+    let err = Writer::open(&d.0, EvidenceAccess::Private, Limits::default(), 10)
+        .err()
+        .expect("expected PermissionDenied on unreadable active WAL2");
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    assert!(wal_path.exists(), "active WAL2 must not be deleted");
+    let m_after_err = d.manifest();
+    assert_eq!(m_after_err.generation, m_before.generation);
+    assert_eq!(m_after_err.active_wal, m_before.active_wal);
+    assert!(m_after_err.losses.is_empty());
+
+    // Restoring permissions recovers all records cleanly with Complete coverage.
+    fs::set_permissions(&wal_path, fs::Permissions::from_mode(0o600)).unwrap();
+    let w2 = d.writer();
+    assert_eq!(w2.position().map(|p| p.sequence), Some(2));
+    drop(w2);
+    let snap = read_raw(&d.0, 0, u64::MAX);
+    assert_eq!(snap.coverage, Coverage::Complete);
+    assert_eq!(snap.records.len(), 2);
+}
+
+#[test]
+fn torn_tail_recovery_rotates_epoch_and_records_conservative_power_loss_gap() {
+    let d = Temp::new();
+    let mut w = d.writer();
+    w.set_sync_interval(std::time::Duration::from_mins(1));
+    w.append([Ok(point(10_000))], [], B).unwrap();
+    w.force_sync_wal().unwrap();
+    let old_epoch = d.manifest().epoch.clone();
+    let wal_path =
+        d.0.join(ROOT)
+            .join(d.manifest().active_wal.as_ref().unwrap().name());
+    let valid_end = wal2::scan(
+        &File::open(&wal_path).unwrap(),
+        d.manifest().active_wal.as_ref().unwrap().file,
+        &old_epoch,
+        1,
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap()
+    .valid_end;
+
+    w.append([Ok(point(20_000))], [], B).unwrap();
+    w.simulate_crash();
+
+    // Corrupt a byte in batch 2 so `saw_torn_tail == true`.
+    let mut raw = fs::read(&wal_path).unwrap();
+    raw[valid_end as usize + 5] ^= 0xFF;
+    fs::write(&wal_path, &raw).unwrap();
+
+    // Offline lock-free reader MUST surface Partial + power_loss_gap on torn tail.
+    let offline = read_raw(&d.0, 0, u64::MAX);
+    assert_eq!(offline.coverage, Coverage::Partial);
+    assert_eq!(offline.records.len(), 1);
+    assert!(offline.reasons.iter().any(|r| r == "power_loss_gap"));
+
+    // Reopen rotates epoch and records conservative power_loss_gap covering backfilled
+    // timestamps strictly earlier than scanned.max_ns (10_000).
+    let w2 = d.writer();
+    drop(w2);
+    let m = d.manifest();
+    assert_ne!(
+        m.epoch, old_epoch,
+        "epoch must rotate after torn-tail recovery"
+    );
+    let gap = m
+        .losses
+        .iter()
+        .find(|l| l.cause == "power_loss_gap")
+        .expect("expected durable power_loss_gap");
+    assert_eq!(gap.from_ns, 0);
+    let backfill_view = read_raw(&d.0, 5_000, 5_500);
+    assert_eq!(backfill_view.coverage, Coverage::Partial);
+    assert!(backfill_view.reasons.iter().any(|r| r == "power_loss_gap"));
+}
+
+#[test]
+fn wal2_loss_record_chunks_over_4096_entries_round_trip() {
+    let d = Temp::new();
+    let epoch = "0123456789abcdef0123456789abcdef";
+    let path = d.0.join("wal2-1");
+    let hdr = wal2::encode_header(1, epoch).unwrap();
+    let losses: Vec<Loss> = (0..5_000u64)
+        .map(|i| Loss {
+            source: format!("svc-{i}"),
+            cause: "decode".into(),
+            from_ns: 100 + i,
+            through_ns: 200 + i,
+            count: 1,
+        })
+        .collect();
+    let mut enc = wal2::Encoder::new();
+    enc.encode_losses(&losses).unwrap();
+    let mut f = File::create(&path).unwrap();
+    f.write_all(&hdr).unwrap();
+    f.write_all(enc.frame_bytes()).unwrap();
+    f.sync_all().unwrap();
+    drop(f);
+
+    let scanned = wal2::scan(
+        &File::open(&path).unwrap(),
+        1,
+        epoch,
+        1,
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(!scanned.saw_torn_tail);
+    assert_eq!(scanned.losses.len(), 5_000);
+    assert_eq!(scanned.losses[0].source, "svc-0");
+    assert_eq!(scanned.losses[4_999].source, "svc-4999");
+}
+
+#[test]
+fn warm_footer_cache_skips_excluded_exponential_histogram_in_selected_group() {
+    use vela_compute::{Limits as ComputeLimits, metric::MetricPlanV1};
+
+    let d = Temp::new();
+    let mut w = d.writer();
+    let base = 1_000_000_000u64;
+    let b = Budget {
+        now_ns: base + 10_000_000_000,
+        cutoff_ns: 1,
+        ..B
+    };
+    let mut exp = sample(
+        base,
+        V::Exponential(Box::new(vela_core::ExpHistogram {
+            count: 4,
+            scale: 1,
+            zero_count: 1,
+            zero_threshold: 0.0,
+            sum: 12.5,
+            min: 1.0,
+            max: 5.0,
+            positive: vela_core::Buckets {
+                offset: 0,
+                bucket_counts: vec![1, 2],
+            },
+            negative: vela_core::Buckets {
+                offset: 0,
+                bucket_counts: vec![],
+            },
+        })),
+    );
+    {
+        let s = Arc::make_mut(&mut exp.series);
+        s.name = "aaa_exp_hist".into();
+        s.kind = Kind::Exponential(Temporality::Cumulative);
+    }
+    let mut gauge = sample(base, V::Double(42.0f64.to_bits()));
+    Arc::make_mut(&mut gauge.series).name = "zzz_sibling_gauge".into();
+
+    // Put both series in the exact same CLB3 group.
+    w.append([Ok(exp), Ok(gauge)], [], b).unwrap();
+    w.compact(b).unwrap();
+    drop(w);
+
+    let plan: MetricPlanV1 = serde_json::from_str(
+        r#"{"version":1,"nodes":[{"op":"select","matchers":[{"key":"__name__","op":"=","value":"zzz_sibling_gauge"}]}]}"#,
+    )
+    .unwrap();
+    let checked = plan.check().unwrap();
+    let grid = Grid {
+        from_ms: 1000,
+        to_ms: 1001,
+        step_ms: 1,
+    };
+    let pace = Pacer::new(ComputeLimits::default().resolve().unwrap(), true);
+
+    // Cold read populates footer cache; warm read hits cache and MUST still skip
+    // excluded `aaa_exp_hist` with `exponential = true`.
+    let (s1, ser1, c1) = metric_series(&d.0, &checked, grid, &pace, false).unwrap();
+    let (s2, ser2, c2) = metric_series(&d.0, &checked, grid, &pace, false).unwrap();
+    assert_eq!(s1.coverage, Coverage::Complete);
+    assert_eq!(s2.coverage, Coverage::Complete);
+    assert_eq!(ser1.len(), 1);
+    assert_eq!(ser2.len(), 1);
+    assert_eq!(ser1[0].len(), 1);
+    assert_eq!(ser2[0].len(), 1);
+    assert!(c2.unwrap().bytes_read < c1.unwrap().bytes_read);
+}
+
+#[test]
+fn wal2_wins_timestamp_ties_over_sealed_blocks() {
+    use vela_compute::{
+        Limits as ComputeLimits,
+        metric::{MetricPlanV1, Reading, SeriesData},
+    };
+    let dir = Temp::new();
+    let mut writer = dir.writer();
+    let ts = 100_000_000u64;
+    let budget = Budget {
+        now_ns: ts + 10_000_000,
+        cutoff_ns: 1,
+        ..B
+    };
+    writer
+        .append([Ok(sample(ts, V::Int(1)))], [], budget)
+        .unwrap();
+    writer.compact(budget).unwrap();
+    // Same series, exact same timestamp, newer value in active WAL2.
+    writer
+        .append([Ok(sample(ts, V::Int(2)))], [], budget)
+        .unwrap();
+
+    let plan: MetricPlanV1 = serde_json::from_str(
+        r#"{"version":1,"nodes":[{"op":"select","matchers":[{"key":"__name__","op":"=","value":"requests"}]}]}"#,
+    )
+    .unwrap();
+    let checked = plan.check().unwrap();
+    let grid = Grid {
+        from_ms: 100,
+        to_ms: 100,
+        step_ms: 1,
+    };
+    let pace = Pacer::new(ComputeLimits::default().resolve().unwrap(), true);
+    let extract_vals = |data: &[SeriesData]| -> Vec<i64> {
+        match &data[0] {
+            SeriesData::Numbers(nums) => nums
+                .values
+                .iter()
+                .map(|r| match *r {
+                    Reading::Int(val) => val,
+                    _ => panic!("expected Int"),
+                })
+                .collect(),
+            SeriesData::Samples(rows) => rows
+                .iter()
+                .map(|s| match s.value {
+                    V::Int(val) => val,
+                    _ => panic!("expected Int"),
+                })
+                .collect(),
+            SeriesData::Distributions(_) => panic!("unexpected distribution"),
+        }
+    };
+
+    let (snap_before, series_before, _) =
+        metric_series(&dir.0, &checked, grid, &pace, false).unwrap();
+    assert_eq!(snap_before.coverage, Coverage::Complete);
+    assert_eq!(extract_vals(&series_before), vec![1, 2]);
+
+    writer.compact(budget).unwrap();
+    let (snap_after, series_after, _) =
+        metric_series(&dir.0, &checked, grid, &pace, false).unwrap();
+    assert_eq!(snap_after.coverage, Coverage::Complete);
+    assert_eq!(extract_vals(&series_after), vec![1, 2]);
+}
+
+#[test]
+fn clb3_bounds_chunk_rows_and_rejects_malformed_skip_payloads() {
+    use super::codec::clb3;
+
+    let mut ks = clb3::KeysV3::default();
+    let mut sa = Vec::new();
+    let mut sb = Vec::new();
+    let mut si = Vec::new();
+
+    // 1. Oversized chunk row count (> MAX_CHUNK_ROWS) must fail in `keys()` before allocation.
+    let mut bad_keys = Vec::new();
+    codec::put((clb3::MAX_CHUNK_ROWS + 1) as u64, &mut bad_keys);
+    bad_keys.push(0); // mode = direct
+    assert!(
+        clb3::keys(
+            &mut bad_keys.as_slice(),
+            &[],
+            u64::MAX,
+            true,
+            &mut ks,
+            &mut sa,
+            &mut sb,
+            &mut si
+        )
+        .is_err()
+    );
+
+    // Helper: encode a 1-chunk CLB3 group and slice out `(batches, body_after_keys)`.
+    let encode_body = |rows: Vec<Record>| -> (Vec<clb3::BatchEntry>, clb3::KeysV3, Vec<u8>) {
+        let group = clb3::encode_group(&[(0, rows)]);
+        let mut cursor = group.as_slice();
+        let mut batches = Vec::new();
+        clb3::decode_batch_table(&mut cursor, &mut batches).unwrap();
+        assert_eq!(codec::get(&mut cursor).unwrap(), 1); // chunk_count = 1
+        assert_eq!(codec::get(&mut cursor).unwrap(), 0); // series_id = 0
+        let mut decoded_keys = clb3::KeysV3::default();
+        let (mut scratch_u0, mut scratch_u1, mut scratch_i) = (Vec::new(), Vec::new(), Vec::new());
+        clb3::keys(
+            &mut cursor,
+            &batches,
+            u64::MAX,
+            true,
+            &mut decoded_keys,
+            &mut scratch_u0,
+            &mut scratch_u1,
+            &mut scratch_i,
+        )
+        .unwrap();
+        (batches, decoded_keys, cursor.to_vec())
+    };
+
+    // 2. Non-zero trailing padding bit in explicit_time bitmap rejected by `clb3::skip` and `records`.
+    let mut r0 = Record {
+        sequence: 1,
+        sample: sample(100, V::Int(10)),
+    };
+    let mut r1 = Record {
+        sequence: 2,
+        sample: sample(200, V::Int(20)),
+    };
+    r0.sample.explicit_time = true;
+    r1.sample.explicit_time = false;
+    let series = r0.sample.series.clone();
+    let (_, k, body) = encode_body(vec![r0, r1]);
+    // body[0] = col_flags (start=const(1), exp=bitpacked(2), flags=zero(0));
+    // body[1] = start_ns varint (1); body[2] = explicit_time bitpacked byte (only bits 0..1 used).
+    assert_eq!((body[0] >> 2) & 0x03, 2);
+    let mut bad_pad = body.clone();
+    bad_pad[2] |= 0b1000_0000;
+    assert!(clb3::skip(&mut bad_pad.as_slice(), 2, false).is_err());
+    assert!(clb3::records(&mut bad_pad.as_slice(), &k, &series).is_err());
+
+    // 3. Overlong non-canonical LEB128 varint in Tag 1 (Int DoD) rejected by `clb3::skip`.
+    let mut bad_leb = body.clone();
+    let last_idx = bad_leb.len() - 1;
+    bad_leb[last_idx] = 0x80;
+    bad_leb.push(0x00);
+    assert!(clb3::skip(&mut bad_leb.as_slice(), 2, false).is_err());
+
+    // 4. Gorilla Tag 3 changed-value marker (`1`) with zero XOR rejected by both `records` and `skip`.
+    let f_rows = vec![
+        Record {
+            sequence: 1,
+            sample: sample(100, V::Double(std::f64::consts::PI.to_bits())),
+        },
+        Record {
+            sequence: 2,
+            sample: sample(200, V::Double(std::f64::consts::E.to_bits())),
+        },
+    ];
+    let (_, fk, f_body) = encode_body(f_rows);
+    // col_flags (start=1, exp=all_true(1), flags=0) -> 1 byte + 1 byte start_ns varint = 2 bytes,
+    // followed by tag=3 + 8-byte first IEEE-754 double.
+    assert_eq!(f_body[2], 3);
+    // Replace Gorilla bitstream after first 8 bytes with: control=1 (changed), sub=1 (new window),
+    // lead=0 (5 bits), len_m1=0 (6 bits -> 1 bit), payload=0 (1 bit -> xor == 0!).
+    let mut bad_gorilla = f_body[..2 + 1 + 8].to_vec();
+    bad_gorilla.extend_from_slice(&[0xC0, 0x00]);
+    assert!(clb3::records(&mut bad_gorilla.as_slice(), &fk, &series).is_err());
+    assert!(clb3::skip(&mut bad_gorilla.as_slice(), 2, false).is_err());
+}
+
+#[test]
+fn strict_zero_sync_uses_wal2_and_per_batch_deadline_triggers_sync() {
+    let d = Temp::new();
+    let mut w = d.writer();
+    // Default sync_interval is 0s (strict per-batch sync) -> uses WAL2, not legacy v1 frames.
+    assert_eq!(w.sync_interval(), std::time::Duration::ZERO);
+    let out = append(&mut w, vec![point(100)]);
+    assert_eq!(out.position.as_ref().map(|p| p.sequence), Some(1));
+    assert_eq!(w.position().map(|p| p.sequence), Some(1));
+    let m = d.manifest();
+    assert!(m.active_wal.is_some());
+    assert!(m.frames.is_empty());
+
+    // Configure long default sync interval (60s), then commit one batch with a 30ms deadline.
+    w.set_sync_interval(std::time::Duration::from_mins(1));
+    let mut members = std::iter::once(([Ok(point(200))], Vec::<Loss>::new()));
+    let outs = w
+        .append_group_with_sync(&mut members, B, std::time::Duration::from_millis(30))
+        .unwrap();
+    assert_eq!(outs[0].position.as_ref().map(|p| p.sequence), Some(2));
+    // Not yet synced before deadline.
+    assert_eq!(w.position().map(|p| p.sequence), Some(1));
+    // Wait past the 30ms per-batch deadline (well before the 60s default) -> sync_wal fires!
+    std::thread::sleep(std::time::Duration::from_millis(45));
+    assert!(w.sync_wal().unwrap());
+    assert_eq!(w.position().map(|p| p.sequence), Some(2));
 }

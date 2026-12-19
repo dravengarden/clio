@@ -706,7 +706,7 @@ fn scan(
         synced_through: None,
         losses: vec![],
     };
-    for _ in 0..3 {
+    for attempt in 0..3 {
         let Ok(mut m) = Manifest::load(&root) else {
             continue;
         };
@@ -761,9 +761,21 @@ fn scan(
         let mut damaged = reads.iter().any(|r| r.broken);
         let mut wal2_rows: Vec<Record> = Vec::new();
         let mut wal2_bounds = Bounds::default();
+        let mut wal2_torn_tail = false;
+        let mut wal2_last_seq = 0u64;
         if let Some(active) = &m.active_wal {
             let wal_path = root.join(active.name());
             let _wal_pin = Pin::new(&wal_path);
+            let mut scan_budget = query.map(|(plan, _, pace, _)| {
+                let lim = (pace
+                    .limits
+                    .max_memory_bytes
+                    .min(plan.plan.limits.max_intermediate_bytes as usize)
+                    as u64
+                    / SAMPLE_BYTES)
+                    .max(1);
+                wal2::ScanBudget::new(Some(pace), Some(lim))
+            });
             let scanned = secure::open_regular_file_read(&wal_path).and_then(|file| {
                 wal2::scan(
                     &file,
@@ -773,9 +785,28 @@ fn scan(
                     Some((from_ns, through_ns)),
                     filter,
                     Some(&identities),
+                    scan_budget.as_mut(),
                 )
             });
             if let Ok(scanned) = scanned {
+                if scanned.exhausted {
+                    view.gap(EXHAUSTED);
+                    return Ok((view, cost));
+                }
+                if scanned.saw_torn_tail {
+                    wal2_torn_tail = true;
+                    damaged = true;
+                    view.gap(writer::POWER_LOSS_GAP);
+                    if query.is_some() {
+                        view.losses.push(Loss {
+                            source: "*".into(),
+                            cause: writer::POWER_LOSS_GAP.into(),
+                            from_ns: m.cutover_ns.min(through_ns),
+                            through_ns,
+                            count: 0,
+                        });
+                    }
+                }
                 for s in scanned.selected_series {
                     if let Ok(text) = serde_json::to_vec(s.as_ref()) {
                         let fp = fold::fingerprint(&text);
@@ -792,18 +823,49 @@ fn scan(
                 for l in scanned.losses {
                     if l.from_ns <= through_ns && l.through_ns >= from_ns {
                         view.gap(&l.cause);
-                        view.losses.push(l);
+                        writer::coalesce_loss(&mut view.losses, l);
                     }
                 }
                 wal2_bounds.samples = scanned.rows.len() as u64;
                 wal2_bounds.decoded_bytes = scanned.total_payload_bytes;
                 wal2_bounds.frame_bytes = scanned.valid_end;
+                wal2_last_seq = scanned.last_seq;
                 wal2_rows = scanned.rows;
             } else {
                 // Concurrent seal/reclaim can retire `wal2-<file>`; retry CURRENT.
                 view.gap("missing or damaged raw frame");
+                if query.is_some() {
+                    view.losses.push(Loss {
+                        source: "*".into(),
+                        cause: "missing or damaged raw frame".into(),
+                        from_ns: m.cutover_ns.min(through_ns),
+                        through_ns,
+                        count: 0,
+                    });
+                }
                 damaged = true;
             }
+        }
+        let visible_high = m.high.max(wal2_last_seq);
+        let wal2_dirty = root
+            .join(writer::WAL2_ACTIVE_MARKER)
+            .try_exists()
+            .unwrap_or(true);
+        let durable = if m.active_wal.is_some() && !wal2_dirty && !damaged {
+            visible_high
+        } else {
+            m.synced_high.unwrap_or(m.high).min(visible_high)
+        };
+        if durable > 0 {
+            view.synced_through = Some(Position {
+                epoch: m.epoch.clone(),
+                sequence: durable,
+            });
+        }
+        if wal2_torn_tail && attempt < 2 {
+            // Retry snapshot discovery in case a concurrent writer was mid-append;
+            // on final attempt proceed so valid prefix + partial coverage + gap are returned.
+            continue;
         }
         if Some(union) != m.retained().map(u128::from) {
             view.gap("missing raw sequences");
@@ -811,7 +873,7 @@ fn scan(
         }
         let reorder =
             || vela_compute::metric::error("METRIC_REORDER", [0, 0], "use sorted snapshot");
-        if visit.is_some() && (overlap || damaged || !wal2_rows.is_empty()) {
+        if visit.is_some() && (overlap || damaged) {
             return Err(reorder());
         }
         let mut available = 0;
@@ -845,6 +907,12 @@ fn scan(
                         b.decoded_bytes = b.decoded_bytes.max(r.decoded_bytes);
                         b.frame_bytes = b.frame_bytes.max(r.frame_bytes);
                     }
+                }
+                if wal2_bounds.samples > 0 {
+                    plan.check_scan(wal2_bounds)?;
+                    b.samples = b.samples.max(wal2_bounds.samples);
+                    b.decoded_bytes = b.decoded_bytes.max(wal2_bounds.decoded_bytes);
+                    b.frame_bytes = b.frame_bytes.max(wal2_bounds.frame_bytes);
                 }
                 b.workspace_bytes = b.workspace_bytes.saturating_add(decoder);
                 let charge = plan.admit(grid, b, memory)?;
@@ -918,7 +986,7 @@ fn scan(
         for l in &m.losses {
             if l.from_ns <= through_ns && l.through_ns >= from_ns {
                 view.gap(&l.cause);
-                view.losses.push(l.clone());
+                writer::coalesce_loss(&mut view.losses, l.clone());
             }
         }
         let explain = query.is_some_and(|(_, _, _, explain)| explain);
@@ -934,9 +1002,6 @@ fn scan(
                 |budget| budget.limit,
             );
             let live = AtomicU64::new(wal2_rows.iter().map(segments::weight).sum());
-            if !explain && !wal2_rows.is_empty() {
-                segments.add_rows(std::mem::take(&mut wal2_rows));
-            }
             let units = reads
                 .iter_mut()
                 .map(std::mem::take)
@@ -958,6 +1023,11 @@ fn scan(
                 }
                 ControlFlow::Continue(())
             });
+            // Append WAL2 rows AFTER immutable frame parts so newer WAL2 records win
+            // timestamp ties over older sealed blocks (matching post-seal semantics).
+            if !explain && !wal2_rows.is_empty() {
+                segments.add_rows(std::mem::take(&mut wal2_rows));
+            }
             if let Some(mut budget) = window {
                 budget.live = live.into_inner();
                 if budget.live > budget.limit {
@@ -982,9 +1052,6 @@ fn scan(
             view.synced_through = None;
             answer = view;
             continue;
-        }
-        if !explain && !wal2_rows.is_empty() {
-            view.records.append(&mut wal2_rows);
         }
         for (lo, hi) in read_plan::batches(&duplicates) {
             let mut seen = BTreeMap::new();
@@ -1091,6 +1158,17 @@ fn scan(
             cost = Some(budget.settle(plan, grid, pace.limits.max_memory_bytes)?);
         }
 
+        if !explain && !wal2_rows.is_empty() {
+            if let Some(fold) = &mut visit {
+                for row in std::mem::take(&mut wal2_rows) {
+                    if !fold(row.sample, available) {
+                        return Err(reorder());
+                    }
+                }
+            } else {
+                view.records.append(&mut wal2_rows);
+            }
+        }
         if let Some(segments) = &mut segments {
             segments.add_rows(std::mem::take(&mut view.records));
         } else {

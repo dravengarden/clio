@@ -72,17 +72,24 @@ fn skip_bytes(b: &mut &[u8], n: usize) -> io::Result<()> {
     Ok(())
 }
 
-fn skip_numbers(b: &mut &[u8], mut n: usize) -> io::Result<()> {
-    while let Some((bytes, rest)) = b.split_first_chunk::<32>() {
-        let ends = usize::from(bytes.iter().map(|x| (*x >> 7) ^ 1).sum::<u8>());
-        if ends >= n {
-            break;
-        }
-        n -= ends;
-        *b = rest;
-    }
+fn skip_numbers(b: &mut &[u8], n: usize) -> io::Result<()> {
     for _ in 0..n {
         get(b)?;
+    }
+    Ok(())
+}
+
+fn skip_bitpacked_checked(b: &mut &[u8], n: usize, width: u32) -> io::Result<()> {
+    if width > 64 {
+        return Err(invalid());
+    }
+    let total_bits = n.checked_mul(width as usize).ok_or_else(invalid)?;
+    let byte_len = total_bits.div_ceil(8);
+    let (raw, rest) = b.split_at_checked(byte_len).ok_or_else(invalid)?;
+    *b = rest;
+    let rem = total_bits % 8;
+    if rem != 0 && (raw[byte_len - 1] >> rem) != 0 {
+        return Err(invalid());
     }
     Ok(())
 }
@@ -310,7 +317,7 @@ fn skip_u64_blocks(b: &mut &[u8], n: usize) -> io::Result<()> {
         if width > 64 {
             return Err(invalid());
         }
-        skip_bytes(b, (count * usize::from(width)).div_ceil(8))?;
+        skip_bitpacked_checked(b, count, u32::from(width))?;
         left -= count;
     }
     Ok(())
@@ -618,6 +625,9 @@ fn decode_gorilla_xor(
                 prev_trailing = trailing;
                 sig << trailing
             };
+            if xor == 0 {
+                return Err(invalid());
+            }
             prev ^= xor;
             emit(i, prev);
         }
@@ -1194,7 +1204,7 @@ pub(in crate::raw) fn keys(
     scratch_i64: &mut Vec<i64>,
 ) -> io::Result<()> {
     let n = usize::try_from(get(b)?).map_err(|_| invalid())?;
-    if n == 0 || n as u64 > remaining {
+    if n == 0 || n > MAX_CHUNK_ROWS || n as u64 > remaining {
         return Err(invalid());
     }
     let mode = byte(b)?;
@@ -1300,7 +1310,7 @@ pub(in crate::raw) fn skip(b: &mut &[u8], n: usize, exponential: bool) -> io::Re
         _ => return Err(invalid()),
     }
     if exp_mode == 2 {
-        skip_bytes(b, n.div_ceil(8))?;
+        skip_bitpacked_checked(b, n, 1)?;
     }
     match flags_mode {
         0 => {}
@@ -1312,7 +1322,7 @@ pub(in crate::raw) fn skip(b: &mut &[u8], n: usize, exponential: bool) -> io::Re
             if width > 32 {
                 return Err(invalid());
             }
-            skip_bytes(b, (n * usize::from(width)).div_ceil(8))?;
+            skip_bitpacked_checked(b, n, u32::from(width))?;
         }
         _ => return Err(invalid()),
     }
@@ -1355,7 +1365,9 @@ pub(in crate::raw) fn skip(b: &mut &[u8], n: usize, exponential: bool) -> io::Re
         }
         3 => {
             let len = usize::try_from(get(b)?).map_err(|_| invalid())?;
-            skip_bytes(b, len)
+            let (payload, rest) = b.split_at_checked(len).ok_or_else(invalid)?;
+            *b = rest;
+            decode_gorilla_xor(payload, n, |_, _| {})
         }
         4 => match byte(b)? {
             0 => {
@@ -1412,7 +1424,7 @@ pub(in crate::raw) fn numbers(
     let (start_mode, exp_mode, flags_mode) = parse_col_flags(b)?;
     let start = decode_starts(b, start_mode, n, &range)?;
     if exp_mode == 2 {
-        skip_bytes(b, n.div_ceil(8))?;
+        skip_bitpacked_checked(b, n, 1)?;
     }
     let mut const_flag: Option<u32> = None;
     let mut flags_vec: Vec<u32> = Vec::new();
@@ -1516,7 +1528,7 @@ pub(in crate::raw) fn distributions(
     let (start_mode, exp_mode, flags_mode) = parse_col_flags(b)?;
     let start_ns = decode_starts(b, start_mode, n, &range)?;
     if exp_mode == 2 {
-        skip_bytes(b, n.div_ceil(8))?;
+        skip_bitpacked_checked(b, n, 1)?;
     }
     match flags_mode {
         0 => {}
