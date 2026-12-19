@@ -8,22 +8,27 @@ description: Define collector span selection and offline trace timeline coverage
 
 ### req-b20010: Trace retention modes
 
-Trace collection defaults to `off`. In `errors_slow`, a span independently
-qualifies when `status == Error`, it carries an `exception` event or non-empty
-`error.type`, it matches an optional additive CEL `keep_if` predicate, or its
-duration meets or exceeds the configured slow threshold (default 1,000 ms with
-optional per-`SpanKind` overrides). Healthy, fast local-root spans are never
-retained unconditionally; a non-qualifying ancestor or local root is retained
-only when linked to a qualifying span in the same batch (up to four parent
-hops) or via a bounded cross-batch pending-ancestor LRU keyed by
-`(trace_id, service_hash, parent_span_id)` (default 64,000 entries, 60 s TTL,
-hard resident ceiling ≤ 4 MiB covering all cache structures). Honor OTLP
-`Span.flags` remote-parent bits (`0x100` / `0x200`) to distinguish known-remote
-boundaries, known-local parents, and unknown provenance. Existing `retain_if`
-narrows admitted spans after qualification. This bounded selection does not
-buffer arbitrary full span trees or retain unrelated siblings. `summary`
-retains all spans in summary form; `full` retains all valid spans in full form,
-subject to storage admission and retention limits.
+Trace collection defaults to `off` globally and may be overridden per stream
+via `[[streams]]` (`traces.mode` and `traces.slow_threshold_ms`) resolved on
+canonical `service.name` before trace selection and RED processing. In
+`errors_slow`, a span independently qualifies when `status == Error`, it
+carries an `exception` event or non-empty `error.type`, it matches an optional
+additive CEL `keep_if` predicate, or its duration meets or exceeds the
+effective slow threshold (default 1,000 ms with optional per-`SpanKind` or
+per-stream overrides). Healthy, fast local-root spans are never retained
+unconditionally; a non-qualifying ancestor or local root is retained only when
+linked to a qualifying span in the same batch (up to four parent hops) or via a
+bounded cross-batch pending-ancestor LRU keyed by `(trace_id, service_hash,
+parent_span_id)` (default 64,000 entries, 60 s TTL, hard resident ceiling ≤ 4
+MiB covering all cache structures). Honor OTLP `Span.flags` remote-parent bits
+(`0x100` / `0x200`) to distinguish known-remote boundaries, known-local
+parents, and unknown provenance. Existing `retain_if` narrows admitted spans
+after qualification. This bounded selection does not buffer arbitrary full span
+trees or retain unrelated siblings. `summary` retains all spans in summary
+form; `full` retains all valid spans in full form, subject to storage admission
+and retention limits. Cross-service traces traversing mixed trace modes report
+partial/unverified `trace_completeness` honestly when any participating stream
+uses selective or disabled retention.
 
 - Verified-by: `test:rust/crates/vela-server/src/server.rs::otlp_http_ingests_protobuf_json_gzip_and_metrics_are_readable_offline`
 - Verified-by: `test:rust/crates/vela-server/src/ancestors.rs::pending_capacity_expiry_refresh_and_eviction`

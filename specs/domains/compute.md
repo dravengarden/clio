@@ -8,20 +8,11 @@ description: Define domain-neutral compute plans, bounded CEL profile, tiered ex
 
 ### req-c7m3q8: Versioned structured plan and bounded CEL profile
 
-Authoring uses versioned JSON and TOML plans (`PlanV1`, `RuleV1`) decoding into
-one Rust model and validated by JSON Schema 2020-12 referenced from OpenAPI
-3.1. Scalar expressions conform strictly to a published bounded CEL profile
-(`cel-v1`) verified against the official CEL conformance suite:
+Authoring uses versioned JSON and TOML plans (`PlanV1`, `RuleV1`) decoding into one Rust model and validated by JSON Schema 2020-12 referenced from OpenAPI 3.1. Scalar expressions conform strictly to a published bounded CEL profile (`cel-v1`) verified against the official CEL conformance suite:
 
-- Allowed: booleans, signed integers, doubles, strings, bytes, timestamps,
-  durations, standard arithmetic, conditionals, constant-key map access, and
-  allowlisted pure functions.
-- Rejected at compile time: unbounded comprehensions, dynamic attribute keys,
-  dynamic regexes, recursion, user-defined functions, mutation, I/O, and
-  ambient wall-clock calls.
-- Logical error masking (`false && err == false`, `true || err == true`) and
-  integer-division semantics match standard CEL; ratio-context integer division
-  emits actionable lint `CEL_INTEGER_RATIO`.
+- Allowed: booleans, signed integers, doubles, strings, bytes, timestamps, durations, standard arithmetic, conditionals, constant-key map access, and allowlisted pure functions.
+- Rejected at compile time: unbounded comprehensions, dynamic attribute keys, dynamic regexes, recursion, user-defined functions, mutation, I/O, and ambient wall-clock calls.
+- Logical error masking (`false && err == false`, `true || err == true`) and integer-division semantics match standard CEL; ratio-context integer division emits actionable lint `CEL_INTEGER_RATIO`.
 
 - Verified-by: `test:rust/crates/vela-cel/tests/conformance.rs::upstream`
 - Verified-by: `test:rust/crates/vela-cel/tests/conformance.rs::profile`
@@ -29,24 +20,14 @@ one Rust model and validated by JSON Schema 2020-12 referenced from OpenAPI
 
 ### req-c7m4r2: Declarative typed field bindings and missing-value policies
 
-Plans and rules support declarative `fields` bindings mapping telemetry paths
-to typed CEL variables with explicit `missing` (`exclude`, `unknown`,
-`default`) and `invalid` (`unknown`, `exclude`, `default`) policies, defaulting
-required bindings to `unknown`. Missing or type-mismatched telemetry must never
-be silently coerced to `0`, `false`, or success, and type drift counts must be
-surfaced in result metadata.
+Plans and rules support declarative `fields` bindings mapping telemetry paths to typed CEL variables with explicit `missing` (`exclude`, `unknown`, `default`) and `invalid` (`unknown`, `exclude`, `default`) policies, defaulting required bindings to `unknown`. Missing or type-mismatched telemetry must never be silently coerced to `0`, `false`, or success, and type drift counts must be surfaced in result metadata.
 
 - Verified-by: `test:rust/crates/vela-cli/tests/compute.rs::typed_policies_and_reducers`
 - Verified-by: `test:rust/crates/vela-cli/tests/compute.rs::joint_unknowns_and_raw_membership`
 
 ### req-c7m5s6: Minimal orthogonal computation primitives
 
-Row-based workloads compose from seven generic primitives: `Project`, `Select`, `Key`,
-`Reduce` (`count`, `count_if`, `sum`, `min`, `max`, `first`, `last`,
-`histogram` with deterministic tie-breaking), `Window` (aligned windows,
-offsets, multi-window comparisons), `Track` (bounded per-key finite automata
-for `consecutive`, `without`, and `sequence`), and `Decide` (classifications,
-assertions, and episode transitions).
+Row-based workloads compose from seven generic primitives: `Project`, `Select`, `Key`, `Reduce` (`count`, `count_if`, `sum`, `min`, `max`, `first`, `last`, `histogram` with deterministic tie-breaking), `Window` (aligned windows, offsets, multi-window comparisons), `Track` (bounded per-key finite automata for `consecutive`, `without`, and `sequence`), and `Decide` (classifications, assertions, and episode transitions).
 
 - Verified-by: `test:rust/crates/vela-cli/tests/compute.rs::typed_policies_and_reducers`
 - Verified-by: `test:rust/crates/vela-cli/tests/compute.rs::track_patterns_virtual_clock_and_isolation`
@@ -128,18 +109,27 @@ per-record evaluation work so cardinality spikes never exhaust host memory or
 block local OTLP ingress:
 
 - Row aggregate dimension overflow folds into an explicit overflow bucket with
-  deterministic admission order across parallel scans.
+  deterministic admission order across parallel scans. `plan run --data-dir`
+  and `schema --data-dir` scan both `<data_dir>/logs/` and `<data_dir>/traces/`
+  streams (honoring explicit signal filters when supplied) so trace plans cover
+  all retained spans.
 - `Track` correlation state must never merge distinct correlation keys into an
   overflow bucket; excess keys are rejected or evicted with explicit
   evidence-loss accounting.
-- For metric plans estimate candidate series × inclusive steps per node
-  under `[compute.limits]` before sample reads. Include subquery expansion,
-  join output, lookbehind, sample counts and working bytes. Reject unknown,
-  overflowing or over-limit bounds with code, span, estimate, limit and
-  repair (narrow selector, shorten window or increase step). Bound syntax
-  bytes, depth, nodes, regex work, series, samples and steps. Enforce
-  actual costs and existing pacing at runtime. Stop with partial coverage
-  and `compute_budget_exceeded` on exhaustion. Never fold metric identities.
+- For metric plans narrow candidate WAL frames by time range and exact label
+  selectors (`select_wal`) before charging `max_scanned_samples` and
+  `max_decoded_bytes` (in both range/instant queries and `visit_diagnostic`),
+  exclude out-of-range WAL frames from sample counts, and estimate candidate
+  series × inclusive steps per node under `[compute.limits]` before sample
+  reads. Include subquery expansion, join output, lookbehind, sample counts and
+  working bytes calibrated to actual per-sample memory overhead so single-series
+  and aggregated range queries over multi-thousand-series stores admit cleanly
+  within default budgets while genuinely unbounded queries still fail closed.
+  Reject unknown, overflowing or over-limit bounds with code, span, estimate,
+  limit and repair (narrow selector, shorten window or increase step). Bound
+  syntax bytes, depth, nodes, regex work, series, samples and steps. Enforce
+  actual costs and existing pacing at runtime. Stop with partial coverage and
+  `compute_budget_exceeded` on exhaustion. Never fold metric identities.
 - Active firing episodes preserve admitted identities under pressure.
 
 - Verified-by: `test:rust/crates/vela-cli/tests/compute.rs::deterministic_bounded_groups`

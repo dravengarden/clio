@@ -8,10 +8,23 @@ description: Describe strict TOML defaults, preflight and standard OpenTelemetry
 
 ### req-b20026: Strict schema
 
-Require a machine identifier and accept the server, storage, signals and remote tables
-in `vela.toml`. Reject unknown fields throughout. Numeric capacities use integer fields;
-byte sizes and durations use parsed strings. Preflight rejects invalid storage or signal
-policies and unsupported outbound options.
+Require a machine identifier and accept the `server`, `storage`, `signals`,
+`streams`, and `remote` tables in `vela.toml`. Reject unknown fields
+throughout. Numeric capacities use integer fields; byte sizes and durations use
+parsed strings. Preflight rejects invalid storage, signal, stream-override, or
+outbound policies.
+
+Optional `[[streams]]` entries override global defaults per canonical
+`service.name` selector (exact service name or single trailing prefix glob such
+as `"eval-*"` or `"agent-*"`), with optional `signal` (`"logs" | "traces" |
+"metrics"`; omitted matches all signals). Any omitted policy field inherits the
+global `[signals.<signal>]` default. Precedence is strictly deterministic:
+exact match beats prefix glob, and among prefix globs the longest literal
+prefix wins. Preflight rejects duplicate selectors, ambiguous equal-length
+globs, malformed patterns, and invalid effective policies (including invalid
+`traces.mode` / `red_metrics` combinations), and emits a warning when a
+shortened `max_age` would make existing on-disk bytes immediately eligible for
+reclamation.
 
 Optional `storage.reader_group` names a local group. Default to private
 0700 directories and 0600 files. Validate group resolution, ability to
@@ -59,17 +72,27 @@ accepting connections. Fail closed without falling back to TCP.
 
 Default data directory is `/var/lib/vela`, global maximum 2 GiB and maximum
 streams 64. Logs and metrics are enabled by default. Logs retain 72 hours with
-512 MiB per-stream cap, 8 MiB segments and one-hour rotation. Metrics retain
-seven days with 256 MiB cap. Traces default to `off`, with 1,000 ms slow
-threshold, 24-hour age, 128 MiB per-stream cap, 16 KiB `Diagnostic` payload
-cap, pending-ancestor LRU defaults of 64,000 entries and 60 s TTL (hard
-resident ceiling ≤ 4 MiB), optional per-kind slow thresholds, optional additive
-`keep_if`, and opt-in `red_metrics` (default `false`, flush interval `15 s`,
-per-service series cap default `2,000` with minimum `32`, global RED series cap
-`16,000`, global RED service cap `64`, and accumulator RAM ceiling ≤ 4 MiB).
-Preflight must reject `red_metrics.enabled = true` when
-`signals.metrics.enabled = false` or `signals.traces.mode = "off"`, and reject
-per-service RED caps below the reserved overflow floor.
+512 MiB per-stream cap, 8 MiB segments, one-hour rotation, 60-second idle seal
+(`seal_idle = "60s"`, `"0s"` disables), and configurable grouped `sync_interval`
+(default `"250ms"` on current LogFs; `"0s"` forces per-batch sync). Metrics
+retain seven days with 256 MiB cap. Traces default to `off`, with 1,000 ms slow
+threshold, 24-hour age, 128 MiB per-stream cap, 60-second idle seal, 16 KiB
+`Diagnostic` payload cap, pending-ancestor LRU defaults of 64,000 entries and
+60 s TTL (hard resident ceiling ≤ 4 MiB), optional per-kind slow thresholds,
+optional additive `keep_if`, and opt-in `red_metrics` (default `false`, flush
+interval `15 s`, per-service series cap default `2,000` with minimum `32`,
+global RED series cap `16,000`, global RED service cap `64`, and accumulator
+RAM ceiling ≤ 4 MiB). Preflight must reject `red_metrics.enabled = true` when
+`signals.metrics.enabled = false` or when neither global `signals.traces.mode`
+nor any `[[streams]]` override enables traces, and reject per-service RED caps
+below the reserved overflow floor.
+
+Each `[[streams]]` override may override `max_age` (including `"0"` for
+age-unlimited retention bounded by byte caps), `max_bytes`, `sync_interval`,
+`seal_idle`, `traces.mode` (`off | errors_slow | summary | full`), and
+`traces.slow_threshold_ms` while inheriting every omitted field from global
+defaults. Policy resolution happens per canonical `service.name` before trace
+selection, RED processing, and stream opening.
 
 Include raw WAL, blocks, indexes, loss metadata and compaction headroom in
 metric and global byte limits. Validate finite positive caps for active
