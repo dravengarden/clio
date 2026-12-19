@@ -1012,7 +1012,8 @@ fn a_query_pays_for_the_series_that_it_selects() {
     limits.max_memory_bytes = 32 << 20;
     limits.max_threads = 1;
     let pace = Pacer::new(limits, false);
-    let plan: MetricPlanV1 = serde_json::from_str(r#"{"version":1,"nodes":[{"op":"select","matchers":[{"key":"__name__","op":"=","value":"requests"}]}]}"#).unwrap();
+    let mut plan: MetricPlanV1 = serde_json::from_str(r#"{"version":1,"nodes":[{"op":"select","matchers":[{"key":"__name__","op":"=","value":"requests"}]}]}"#).unwrap();
+    plan.limits.max_decoded_bytes = 64 << 10;
     let plan = plan.check().unwrap();
     let grid = Grid {
         from_ms: 1,
@@ -2990,7 +2991,7 @@ fn group_commit_isolates_retryable_failures() {
         assert!(matches!(failure, Err(WriteError::Retryable(_))), "{stage}");
         assert!(d.read().records.is_empty(), "{stage}");
     }
-    // 3. An interruption on WAL2 group commit leaves every member or none (with torn-tail gap).
+    // 3. An interruption on WAL2 group commit leaves each member whole or out (with torn-tail gap).
     for stage in ["wal", "short_wal", "wal_written", "wal_synced"] {
         let d = Temp::new();
         let mut w = d.writer();
@@ -3002,10 +3003,11 @@ fn group_commit_isolates_retryable_failures() {
         });
         writer::CRASH.set("");
         assert!(interrupted.is_err(), "{stage}");
-        let count = if matches!(stage, "wal_written" | "wal_synced") {
-            4
-        } else {
-            1
+        let count = match stage {
+            "wal" => 1,
+            // Half of the bytes: the frame of the first member is complete.
+            "short_wal" => 2,
+            _ => 4,
         };
         assert_eq!(d.read().records.len(), count, "{stage}");
         let mut w = d.writer();
@@ -4784,4 +4786,162 @@ fn scan_budget_enforces_combined_payload_and_column_temp_peak() {
         scanned.exhausted,
         "ScanBudget must reject simultaneous payload + column-vector peak exceeding mem_limit"
     );
+}
+
+/// The manifest can name samples that the crash took with their proof.
+#[test]
+fn samples_the_manifest_had_as_durable_are_missed() {
+    let dir = Temp::new();
+    let mut w = dir.writer();
+    append(&mut w, vec![point(100)]);
+    append(&mut w, vec![point(200)]);
+    // A transaction that keeps the WAL records what is synced.
+    w.republish_for_test(B);
+    let m = dir.manifest();
+    let active = m.active_wal.clone().unwrap();
+    w.simulate_crash();
+    let root = dir.0.join(ROOT);
+    let path = root.join(active.name());
+    let bytes = fs::read(&path).unwrap();
+    let mut end = wal2::HEADER_LEN;
+    let mut batches = 0;
+    while batches < 1 {
+        let len = u32::from_le_bytes(bytes[end..end + 4].try_into().unwrap()) as usize;
+        batches += usize::from(bytes[end + 4] == 2);
+        end += wal2::FRAME_HEADER_LEN + len;
+    }
+    let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+    file.set_len(end as u64).unwrap();
+    fs::remove_file(root.join("WAL2_SYNCED")).unwrap();
+    let view = read_raw(&dir.0, 0, u64::MAX);
+    assert_eq!(view.records.len(), 1);
+    assert_eq!(view.coverage, Coverage::Partial);
+    assert!(view.reasons.iter().any(|r| r == "power_loss_gap"));
+}
+
+/// What was synced before a seal stays so when the seal fails.
+#[test]
+fn a_failed_seal_keeps_the_proof_of_its_sync() {
+    let dir = Temp::new();
+    let mut w = dir.writer();
+    w.set_sync_interval(std::time::Duration::from_mins(1));
+    w.append([Ok(point(100))], [], B).unwrap();
+    assert_eq!(w.position(), None);
+    writer::FAIL.set("block_synced");
+    assert!(w.compact(B).is_err());
+    writer::FAIL.set("");
+    assert_eq!(w.position().map(|p| p.sequence), Some(1));
+    let durable = |d: &Temp| d.read().synced_through.map(|p| p.sequence);
+    assert_eq!(durable(&dir), Some(1));
+}
+
+/// A sync that failed once is not made good by one that has nothing to write.
+#[test]
+fn unsynced_frames_are_written_again_after_a_failed_sync() {
+    for lost in [false, true] {
+        let dir = Temp::new();
+        let mut w = dir.writer();
+        w.set_sync_interval(std::time::Duration::from_mins(1));
+        w.append([Ok(point(100))], [], B).unwrap();
+        writer::FAIL.set("wal_synced");
+        assert!(w.force_sync_wal().is_err());
+        writer::FAIL.set("");
+        if lost {
+            let name = dir.manifest().active_wal.unwrap().name();
+            let path = dir.0.join(ROOT).join(name);
+            let mut bytes = fs::read(&path).unwrap();
+            bytes[wal2::HEADER_LEN..].fill(0);
+            fs::write(&path, bytes).unwrap();
+        }
+        assert_eq!(w.force_sync_wal().is_ok(), !lost);
+        assert_eq!(w.position().is_some(), !lost);
+        if lost {
+            let tight = Budget {
+                cap: w.bytes().unwrap(),
+                peak: w.bytes().unwrap(),
+                ..B
+            };
+            assert!(w.flush_on_shutdown(tight).is_err());
+            assert!(dir.0.join(ROOT).join("WAL2_ACTIVE").exists());
+        }
+    }
+}
+
+/// Limits and frames are those of a request, whoever it is grouped with.
+#[test]
+fn grouped_requests_keep_their_own_limits_and_frames() {
+    let dir = Temp::new();
+    let mut w = dir.writer();
+    let width = Limits::default().block_width_ms * 1_000_000;
+    let b = Budget {
+        now_ns: 400 * width,
+        cutoff_ns: 0,
+        ..B
+    };
+    let rows = |from: u64, n: u64| (from..from + n).map(|i| Ok(point(i * width + 1))).collect();
+    let mut members = [rows(1, 128), rows(129, 128)]
+        .into_iter()
+        .map(|rows: Vec<Result<Sample, Loss>>| (rows, []));
+    let out = w.append_group(&mut members, b).unwrap();
+    assert_eq!(out.len(), 2);
+    for o in &out {
+        assert_eq!((o.accepted.len(), o.rejected), (128, 0), "{:?}", o.reason);
+    }
+    let name = dir.manifest().active_wal.unwrap().name();
+    let path = dir.0.join(ROOT).join(name);
+    let bytes = fs::read(&path).unwrap();
+    let mut at = wal2::HEADER_LEN;
+    let mut counts = Vec::new();
+    while let Some(len) = bytes.get(at..at + 4) {
+        let len = u32::from_le_bytes(len.try_into().unwrap()) as usize;
+        if len == 0 {
+            break;
+        }
+        if bytes[at + 4] == 2 {
+            let count = at + wal2::FRAME_HEADER_LEN + 16;
+            counts.push(u32::from_le_bytes(
+                bytes[count..count + 4].try_into().unwrap(),
+            ));
+        }
+        at += wal2::FRAME_HEADER_LEN + len;
+    }
+    assert_eq!(counts, [128, 128]);
+}
+
+/// Nothing was lost between two losses, so nothing there is uncertain.
+#[test]
+fn losses_that_do_not_touch_stay_apart() {
+    let loss = |from_ns, through_ns| Loss {
+        source: "a".into(),
+        cause: "decode".into(),
+        from_ns,
+        through_ns,
+        count: 1,
+    };
+    let mut ledger = Vec::new();
+    for (from, through) in [(10, 20), (100, 110), (21, 30), (50, 60), (25, 49)] {
+        writer::coalesce_loss(&mut ledger, loss(from, through));
+    }
+    ledger.sort_by_key(|l| l.from_ns);
+    let got: Vec<_> = ledger
+        .iter()
+        .map(|l| (l.from_ns, l.through_ns, l.count))
+        .collect();
+    assert_eq!(got, [(10, 60, 4), (100, 110, 1)]);
+    for i in 0..1000 {
+        writer::coalesce_loss(&mut ledger, loss(1_000 + 10 * i, 1_000 + 10 * i));
+    }
+    assert!(ledger.len() <= 16);
+    assert_eq!(ledger.iter().map(|l| l.count).sum::<u64>(), 1_005);
+    for i in 0..1000 {
+        let t = 1_000 + 10 * i;
+        assert!(ledger.iter().any(|l| l.from_ns <= t && t <= l.through_ns));
+    }
+
+    let dir = Temp::new();
+    let mut w = dir.writer();
+    w.append::<Sample>([], [loss(10, 20), loss(100, 110)], B)
+        .unwrap();
+    let between = read_raw(&dir.0, 50, 60);
+    assert!(between.losses.is_empty(), "{:?}", between.losses);
 }

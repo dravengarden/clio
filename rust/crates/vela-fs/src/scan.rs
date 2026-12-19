@@ -71,7 +71,8 @@ pub(crate) fn newest_first(listing: layout::Listing) -> Vec<StoreFile> {
 pub(crate) trait Visit<T> {
     /// The blocks of a segment to read, in that order. Those that are left out
     /// can be accounted for here.
-    fn select(&mut self, blocks: &Blocks, pace: &Pacer) -> Vec<usize>;
+    /// Sets `damaged` when something that would exclude blocks is not intact.
+    fn select(&mut self, blocks: &Blocks, pace: &Pacer, damaged: &mut bool) -> Vec<usize>;
     /// Is a selected block still needed? Once it is not, it must stay so.
     fn wants(&mut self, _: &Block) -> bool {
         true
@@ -543,7 +544,11 @@ impl<'a, P, V> Scan<'_, 'a, P, V> {
             pool.finish(&mut |found| self.accept(found))?;
             return self.segment(number, meta);
         };
-        let selected = self.visitor.select(blocks, self.pace);
+        let mut damaged = false;
+        let selected = self.visitor.select(blocks, self.pace, &mut damaged);
+        if damaged {
+            self.damaged.insert(number);
+        }
         let matching = selected.iter().map(|&at| &blocks.parts[at]);
         let matching = matching.filter(|b| self.prefilter.is_none_or(|f| f.can_match(b)));
         pool.expect(matching.map(weight).sum());

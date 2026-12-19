@@ -60,7 +60,8 @@ bucket regions, zero count, optional fields and exact counts.
 
 Persist bounded OTLP rejection counts by cause, affected source and
 time range for offline coverage, including decode and late losses.
-Coalesce ranges conservatively under pressure. If loss recording fails,
+Keep ranges that do not touch apart and coalesce them conservatively
+under pressure. If loss recording fails,
 fail closed and flag uncertain coverage on recovery. The loss
 ledger applies only to OTLP jobs, not independent log-derived emitters. A
 visible delta makes whole-request retries unsafe (ADR-0003). Interval
@@ -71,6 +72,7 @@ gauges use latest timestamp with deterministic numeric tie-breaking. Storage seq
 - Verified-by: `test:rust/crates/vela-server/src/store_manager.rs::round16_gauge_equal_ts_commutativity_corrupt_otlp_job_and_dormant_zst_reconcile`
 - Verified-by: `test:rust/crates/vela-fs/src/raw/tests.rs::full_disk_and_bounded_loss_ledger_are_visible_offline`
 - Verified-by: `test:rust/crates/vela-fs/src/raw/tests.rs::recovery_uncertainty_is_published_bounded_and_expires`
+- Verified-by: `test:rust/crates/vela-fs/src/raw/tests.rs::losses_that_do_not_touch_stay_apart`
 - Verified-by: `test:rust/crates/vela-server/src/store_manager.rs::malformed_metric_loss_has_finite_receive_window`
 
 ### req-b20006: Exponential histogram
@@ -142,6 +144,8 @@ Stream sorted cursors with a bounded fan-in heap, remap IDs by canonical identit
 - Verified-by: `test:rust/crates/vela-fs/src/raw/tests.rs::in_order_seals_keep_disjoint_blocks_immutable`
 - Verified-by: `test:rust/crates/vela-fs/src/raw/tests.rs::reordering_within_the_wal_is_not_overlap`
 - Verified-by: `test:rust/crates/vela-fs/src/raw/tests.rs::unset_overlap_bounds_fit_the_resident_budget`
+- Verified-by: `test:rust/crates/vela-fs/src/raw/tests.rs::a_failed_seal_keeps_the_proof_of_its_sync`
+- Verified-by: `test:rust/crates/vela-fs/src/raw/tests.rs::unsynced_frames_are_written_again_after_a_failed_sync`
 
 ### req-p2b002: Lock-free raw snapshot
 
@@ -162,6 +166,7 @@ Merge authenticated run streams, WAL intervals and validated v1 sequence sets ac
 - Verified-by: `test:rust/crates/vela-fs/src/raw/tests.rs::concurrent_readers_only_observe_committed_prefixes`
 - Verified-by: `test:rust/crates/vela-fs/src/raw/tests.rs::damage_tails_and_unpublished_files_are_not_commit_proof`
 - Verified-by: `test:rust/crates/vela-fs/src/raw/tests.rs::identical_overlap_conflict_and_missing_ranges`
+- Verified-by: `test:rust/crates/vela-fs/src/raw/tests.rs::samples_the_manifest_had_as_durable_are_missed`
 
 ### req-p2b003: Offline metric diagnostics
 
@@ -192,6 +197,7 @@ non-retryable.
 
 - Verified-by: test:rust/crates/vela-fs/src/raw/tests.rs::group_commit_matches_sequential_commits
 - Verified-by: test:rust/crates/vela-fs/src/raw/tests.rs::group_commit_isolates_retryable_failures
+- Verified-by: test:rust/crates/vela-fs/src/raw/tests.rs::grouped_requests_keep_their_own_limits_and_frames
 - Verified-by: test:rust/crates/vela-server/src/store_manager.rs::concurrent_metric_requests_share_publication
 - Verified-by: test:rust/crates/vela-server/src/store_manager.rs::group_leader_panic_answers_followers
 - Verified-by: test:rust/crates/vela-server/src/store_manager.rs::group_commit_orders_members_by_earliest_sample

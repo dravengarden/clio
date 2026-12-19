@@ -181,8 +181,8 @@ struct FindNewest<'a> {
 }
 
 impl Visit<(Row, usize)> for FindNewest<'_> {
-    fn select(&mut self, blocks: &Blocks, pace: &Pacer) -> Vec<usize> {
-        let selected = blocks.select(self.spec, Some(pace));
+    fn select(&mut self, blocks: &Blocks, pace: &Pacer, damaged: &mut bool) -> Vec<usize> {
+        let selected = blocks.select(self.spec, Some(pace), damaged);
         (0..selected.len()).rev().filter(|&n| selected[n]).collect()
     }
 
@@ -284,10 +284,10 @@ struct Each<'a, F> {
 }
 
 impl<F: FnMut(&Row)> Visit<Row> for Each<'_, F> {
-    fn select(&mut self, blocks: &Blocks, pace: &Pacer) -> Vec<usize> {
+    fn select(&mut self, blocks: &Blocks, pace: &Pacer, damaged: &mut bool) -> Vec<usize> {
         match self.spec {
             Some(spec) => {
-                let selected = blocks.select(spec, Some(pace));
+                let selected = blocks.select(spec, Some(pace), damaged);
                 (0..selected.len()).filter(|&n| selected[n]).collect()
             }
             None => (0..blocks.parts.len()).collect(),
@@ -353,7 +353,7 @@ struct Tail {
 
 impl Visit<Row> for Tail {
     /// Only the last blocks.
-    fn select(&mut self, blocks: &Blocks, _: &Pacer) -> Vec<usize> {
+    fn select(&mut self, blocks: &Blocks, _: &Pacer, _: &mut bool) -> Vec<usize> {
         let mut first = blocks.parts.len();
         let mut records = 0;
         while first > 0 && records < self.n as u64 {

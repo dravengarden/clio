@@ -143,6 +143,8 @@ pub struct ServerShutdownReport {
     pub remaining_requests: usize,
     pub remaining_connections: usize,
     pub flush_timed_out: bool,
+    /// The last sync of a store failed: some of what was accepted may be lost.
+    pub flush_failed: bool,
 }
 
 impl RunningServer {
@@ -190,26 +192,25 @@ impl RunningServer {
         let sock_cleanup = self.unix_socket.clone().zip(self.unix_identity);
         #[cfg(unix)]
         let query_sock_cleanup = self.query_socket.clone().zip(self.query_socket_identity);
-        let flush_ok = matches!(
-            tokio::time::timeout(
-                teardown_deadline.saturating_duration_since(tokio::time::Instant::now()),
-                tokio::task::spawn_blocking(move || {
-                    mgr_flush.flush_all();
-                    mgr_flush.close_writers();
-                    #[cfg(unix)]
-                    if let Some((sock, ident)) = sock_cleanup {
-                        remove_unix_socket_if_owned(&sock, ident);
-                    }
-                    #[cfg(unix)]
-                    if let Some((sock, ident)) = query_sock_cleanup {
-                        remove_unix_socket_if_owned(&sock, ident);
-                    }
-                }),
-            )
-            .await,
-            Ok(Ok(()))
-        );
-        let flush_timed_out = !close_ok || !flush_ok;
+        let flushed = tokio::time::timeout(
+            teardown_deadline.saturating_duration_since(tokio::time::Instant::now()),
+            tokio::task::spawn_blocking(move || {
+                mgr_flush.flush_all();
+                let durable = mgr_flush.close_writers();
+                #[cfg(unix)]
+                if let Some((sock, ident)) = sock_cleanup {
+                    remove_unix_socket_if_owned(&sock, ident);
+                }
+                #[cfg(unix)]
+                if let Some((sock, ident)) = query_sock_cleanup {
+                    remove_unix_socket_if_owned(&sock, ident);
+                }
+                durable
+            }),
+        )
+        .await;
+        let flush_timed_out = !close_ok || !matches!(flushed, Ok(Ok(_)));
+        let flush_failed = matches!(flushed, Ok(Ok(false)));
 
         let remaining_requests = self.active_requests.load(Ordering::Acquire);
         let remaining_connections = self.active_connections.load(Ordering::Acquire);
@@ -217,10 +218,12 @@ impl RunningServer {
         ServerShutdownReport {
             drained_cleanly: remaining_requests == 0
                 && remaining_connections == 0
-                && !flush_timed_out,
+                && !flush_timed_out
+                && !flush_failed,
             remaining_requests,
             remaining_connections,
             flush_timed_out,
+            flush_failed,
         }
     }
 }

@@ -139,6 +139,14 @@ pub(super) fn binary<'a>(
     }
     Ok(rows)
 }
+/// The smaller one. A NaN is only the answer if there is nothing else.
+pub(super) fn least(a: f64, b: f64) -> f64 {
+    if b < a || a.is_nan() { b } else { a }
+}
+/// As [`least`], the larger one.
+pub(super) fn greatest(a: f64, b: f64) -> f64 {
+    if b > a || a.is_nan() { b } else { a }
+}
 /// As [`statistic`], for those that need no list of the values.
 pub(super) fn folded(op: &str, xs: impl ExactSizeIterator<Item = f64>) -> Option<f64> {
     let len = xs.len() as f64;
@@ -146,8 +154,8 @@ pub(super) fn folded(op: &str, xs: impl ExactSizeIterator<Item = f64>) -> Option
         "count" => len,
         "sum" => xs.sum(),
         "avg" => xs.sum::<f64>() / len,
-        "min" => xs.fold(f64::INFINITY, f64::min),
-        "max" => xs.fold(f64::NEG_INFINITY, f64::max),
+        "min" => xs.fold(f64::NAN, least),
+        "max" => xs.fold(f64::NAN, greatest),
         _ => return None,
     })
 }
@@ -159,8 +167,8 @@ pub(super) fn statistic(op: &str, mut xs: Vec<f64>, p: &[f64]) -> Estimate<f64> 
         "group" | "present" => 1.,
         "sum" => xs.iter().sum(),
         "avg" => mean(),
-        "min" => xs.into_iter().fold(f64::INFINITY, f64::min),
-        "max" => xs.into_iter().fold(f64::NEG_INFINITY, f64::max),
+        "min" => xs.into_iter().fold(f64::NAN, least),
+        "max" => xs.into_iter().fold(f64::NAN, greatest),
         "stdvar" | "stddev" => {
             let m = mean();
             let var = xs.iter().map(|x| (x - m).powi(2)).sum::<f64>() / len;
@@ -170,7 +178,8 @@ pub(super) fn statistic(op: &str, mut xs: Vec<f64>, p: &[f64]) -> Estimate<f64> 
             if !(0.0..=1.).contains(&p[0]) {
                 return Err("invalid_quantile");
             }
-            xs.sort_by(f64::total_cmp);
+            // A NaN counts as the smallest, whatever its sign.
+            xs.sort_by(|a, b| b.is_nan().cmp(&a.is_nan()).then(a.total_cmp(b)));
             let i = p[0] * (len - 1.);
             xs[i as usize] + (xs[i.ceil() as usize] - xs[i as usize]) * i.fract()
         }
@@ -199,7 +208,7 @@ pub(super) fn aggregate<'a>(
     };
     let mut out = vec![];
     let whole_rows = matches!(op, "topk" | "bottomk")
-        || matches!(op, "sum" | "avg") && input.iter().any(|r| r.samples.buckets() > 0);
+        || matches!(op, "sum" | "avg") && input.iter().any(|r| r.samples.is_histogram());
     if !whole_rows {
         let mut groups: Vec<(Labels, Vec<f64>)> = vec![];
         for r in input {
@@ -226,8 +235,11 @@ pub(super) fn aggregate<'a>(
     for (l, mut group) in groups {
         if matches!(op, "topk" | "bottomk") {
             group.sort_by(|a, b| {
-                let cmp = a.value().total_cmp(&b.value());
-                if op == "topk" { cmp.reverse() } else { cmp }
+                let (a, b) = (a.value(), b.value());
+                let cmp = a.total_cmp(&b);
+                let cmp = if op == "topk" { cmp.reverse() } else { cmp };
+                // A NaN is neither large nor small.
+                a.is_nan().cmp(&b.is_nan()).then(cmp)
             });
             out.extend(group.into_iter().take(p[0] as usize));
             continue;
@@ -444,7 +456,7 @@ pub(super) fn rollup(op: Rollup, xs: &[Point], params: &[f64], t: u64) -> Estima
     let mut hist: Option<Box<Histogram>> = None;
     for w in xs.windows(2) {
         let (a, b) = (&w[0], &w[1]);
-        let restart = b.distribution_reset || restarted(a.at_ns, a.start_ns, b.start_ns);
+        let restart = b.distribution_reset || restarted(a.seen_ns, a.start_ns, b.start_ns);
         let reset = if let (Some(old), Some(mut new)) = (&a.histogram, b.histogram.clone()) {
             let reset = new.difference(old, restart)?;
             if let Some(h) = &mut hist {
@@ -507,7 +519,7 @@ pub(super) fn classic_resets(i: usize, rows: &mut Rows, names: &mut Interner, q:
         for i in group {
             for (j, w) in rows[*i].samples.points().windows(2).enumerate() {
                 let (a, b) = (&w[0], &w[1]);
-                if restarted(a.at_ns, a.start_ns, b.start_ns)
+                if restarted(a.seen_ns, a.start_ns, b.start_ns)
                     || match (a.integer, b.integer) {
                         (Some(x), Some(y)) => x > y,
                         _ => a.value > b.value,

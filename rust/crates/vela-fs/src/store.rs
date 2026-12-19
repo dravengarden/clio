@@ -1318,7 +1318,12 @@ fn compressed_matches_committed_raw(seg_path: &Path, active_path: &Path) -> bool
 
 /// Stream-validate and summarize the committed prefix of `active-<n>.jsonl` in O(1) RAM (R16#18).
 fn summarize_active_file_checked(path: &Path) -> io::Result<(u64, SegmentMeta, BlocksBuilder)> {
-    let prefix_len = committed_active_prefix_len(path)?;
+    let prefix_len = match committed_active_prefix_len(path) {
+        // After a power loss, what was synced before is still there. It is not
+        // sealed, as that would hide that more was committed.
+        Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => layout::readable_len(path)?,
+        len => len?,
+    };
     let mut builder = SummaryBuilder::new(prefix_len);
     if prefix_len > 0 {
         summarize_prefix(path, prefix_len, &mut builder)?;
@@ -1458,6 +1463,9 @@ pub(crate) fn compress_with_delta_budgeted_with_access(
     if prefix_len == 0 {
         return remove_empty(dir, &active, disk_budget);
     }
+    if !may_replace_segment(dir, n, &active, prefix_len) {
+        return Ok(false);
+    }
     let _place = Sealing::wait();
     let seal = || seal_prefix(dir, n, &active, prefix_len, zstd_level, disk_budget, access);
     // A thread of its own gives its memory back when it ends. The caller is one
@@ -1471,6 +1479,29 @@ pub(crate) fn compress_with_delta_budgeted_with_access(
             Err(_) => seal(),
         }
     })
+}
+
+/// Whether sealing the raw file `active` again loses nothing that a segment of the
+/// same generation has: there is none, it says the same, or it was made from the
+/// same bytes. Anything else is a conflict, and both are kept.
+fn may_replace_segment(dir: &Path, n: u64, active: &Path, prefix_len: u64) -> bool {
+    let seg = layout::payload(dir, n);
+    if seg.symlink_metadata().is_err() || compressed_matches_committed_raw(&seg, active) {
+        return true;
+    }
+    let Some(meta) = layout::read_meta(&dir.join(idx_name(n))) else {
+        return false;
+    };
+    let raw = || -> io::Result<String> {
+        let mut raw = fs_security::open_private_file_read(active)?.take(prefix_len);
+        let mut hash = Sha256::new();
+        io::copy(&mut raw, &mut hash)?;
+        Ok(crate::seal::hex(&hash.finalize()))
+    };
+    meta.meta_checksum == Some(meta.compute_meta_checksum())
+        && meta.raw_prefix_len == Some(prefix_len)
+        && meta.raw_prefix_sha256.is_some()
+        && meta.raw_prefix_sha256 == raw().ok()
 }
 
 fn seal_prefix(
@@ -1974,18 +2005,11 @@ pub(crate) fn retain_with_delta_with_access(
             break;
         }
         let len = active_generation_bytes(path);
-        let mtime_ms = path
-            .metadata()
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or(now_ms, |d| d.as_millis() as u64);
         let Ok((_, checked_meta, _)) = summarize_active_file_checked(path) else {
             // Corrupt complete line in raw file: keep file so readers report unreadable (#23).
             continue;
         };
-        let content_max = checked_meta.max_ts_ms;
-        let effective_max = content_max.max(mtime_ms);
+        let effective_max = checked_meta.max_ts_ms;
         pruned_max = Some(pruned_max.map_or(effective_max, |m: u64| m.max(effective_max)));
         to_remove_raw.push(path.clone());
         total = total.saturating_sub(len);
@@ -2523,13 +2547,7 @@ pub fn oldest_evictable_raw_dir(
             continue;
         };
         let len = active_generation_bytes(path);
-        let mtime_ms = path
-            .metadata()
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or_else(crate::now_epoch_ms, |d| d.as_millis() as u64);
-        let eff_max = checked_meta.max_ts_ms.max(mtime_ms);
+        let eff_max = checked_meta.max_ts_ms;
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
@@ -2593,13 +2611,7 @@ pub(crate) fn oldest_evictable_sealed_raw_in(
         let Ok((_, checked_meta, _)) = summarize_active_file_checked(&path) else {
             continue;
         };
-        let mtime_ms = path
-            .metadata()
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or_else(crate::now_epoch_ms, |d| d.as_millis() as u64);
-        let eff_max = checked_meta.max_ts_ms.max(mtime_ms);
+        let eff_max = checked_meta.max_ts_ms;
         if best
             .as_ref()
             .is_none_or(|(b_ts, b_name)| (eff_max, name.as_str()) < (*b_ts, b_name.as_str()))
@@ -3004,7 +3016,7 @@ fn record_pruned_with_access(
 /// write the buffer. For applications that must never block, use
 /// [`crate::AsyncLogWriter`].
 pub struct LogFsStore {
-    core: StreamCore,
+    pub(crate) core: StreamCore,
     buffer: Vec<Pending>,
     buffered_bytes: usize,
     written_records: u64,

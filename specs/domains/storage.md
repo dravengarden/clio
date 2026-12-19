@@ -50,7 +50,9 @@ pruning are preserved as unreadable with their generation reserved. Older
 
 Read only the committed active prefix where length metadata is available;
 current length sidecars alternate checksummed slots.
-A torn or ambiguous length must not silently authorize extra data. Appends
+A torn or ambiguous length must not silently authorize extra data. When the
+file is shorter than its newest length, read up to the older one and report the
+loss. Appends
 and their length updates are not fsynced per batch. Rotation syncs raw
 data and length before compression; compressed payload and atomic metadata
 publication use sync boundaries. Logical file-granularity consistency is
@@ -63,7 +65,9 @@ bounded timer even when idle, and at rotation. Advance `synced_through`
 only over a contiguous prefix after data, covering length metadata and
 required directory entries are synced in that order. Preserve the proven
 prefix through later length-slot reuse and generation replacement.
-On any failed sync retain only proven progress and surface the error.
+On any failed sync retain only proven progress and surface the error: a
+stream that syncs every batch then fails the request as non-retryable, and a
+shutdown does not report a clean drain.
 Never compare across epochs. Change epoch on restart, rollback or stream
 recreation to prevent reused offsets from confirming lost writes.
 
@@ -72,6 +76,9 @@ recreation to prevent reused offsets from confirming lost writes.
 - Verified-by: `test:rust/crates/vela-fs/src/tests.rs::grouped_sync_enforces_order_and_retains_proven_prefix_on_injected_faults`
 - Verified-by: `test:rust/crates/vela-fs/src/tests.rs::continuous_ingestion_does_not_starve_grouped_sync_deadline`
 - Verified-by: `test:rust/crates/vela-fs/src/tests.rs::reopen_unsynced_tail_syncs_before_slot_reuse_and_refuses_reuse_on_sync_fault`
+- Verified-by: `test:rust/crates/vela-fs/src/tests.rs::a_lost_tail_does_not_hide_what_was_synced_before`
+- Verified-by: `test:rust/crates/vela-fs/src/tests.rs::a_batch_that_was_not_synced_is_not_accepted`
+- Verified-by: `test:rust/crates/vela-server/src/store_manager.rs::records_that_were_not_synced_fail_the_request_for_good`
 
 ### req-3h6v9k: Segment indexes
 
@@ -124,6 +131,7 @@ reopening an active generation.
 
 - Verified-by: `test:rust/crates/vela-fs/src/tests.rs::recovery_handles_every_interrupted_compression_step`
 - Verified-by: `test:rust/crates/vela-fs/src/tests.rs::round17_recovery_preserves_conflicts_indexless_and_enforces_line_limit`
+- Verified-by: `test:rust/crates/vela-fs/src/tests.rs::sealing_never_replaces_a_segment_that_has_more`
 
 ### req-7q4n8m: Retention and evidence gaps
 
@@ -141,6 +149,7 @@ of incomplete input.
 - Verified-by: `test:rust/crates/vela-fs/src/tests.rs::retention_reads_an_unchanged_segment_only_once`
 - Verified-by: `test:rust/crates/vela-fs/src/tests.rs::sealed_raw_eviction_never_unlinks_live_active_file`
 - Verified-by: `test:rust/crates/vela-fs/src/tests.rs::query_reports_unreadable_and_retention_gaps_as_incomplete`
+- Verified-by: `test:rust/crates/vela-fs/src/tests.rs::the_watermark_of_a_pruned_raw_file_is_that_of_its_records`
 
 See [storage ADR](../decisions/adr-0001-plain-file-storage.md) for the
 durability trade-off.

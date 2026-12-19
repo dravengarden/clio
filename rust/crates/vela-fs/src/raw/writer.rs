@@ -44,7 +44,7 @@ impl Watermark {
     }
 }
 
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -350,22 +350,61 @@ impl SeriesInterner {
     }
 }
 
+/// Intervals that one source and cause can have before the closest are joined.
+const LOSS_INTERVALS: usize = 16;
+
+/// Add `l` to a bounded ledger. Intervals are joined when they touch; those
+/// between which nothing was lost are kept apart until there are too many.
 pub(super) fn coalesce_loss(losses: &mut Vec<Loss>, mut l: Loss) {
-    if losses.len() >= 254 && l.cause != UNCERTAIN_LOSS && l.cause != POWER_LOSS_GAP {
-        // A single conservative catch-all prevents unbounded source churn.
-        l.source = "*".into();
-        l.cause = "coalesced OTLP loss".into();
+    let mut same = 0;
+    losses.retain(|x| {
+        if x.source != l.source || x.cause != l.cause {
+            return true;
+        }
+        let apart = x.through_ns.saturating_add(1) < l.from_ns
+            || l.through_ns.saturating_add(1) < x.from_ns;
+        if apart {
+            same += 1;
+        } else {
+            join(&mut l, x);
+        }
+        apart
+    });
+    let full = losses.len() >= 254;
+    if same >= LOSS_INTERVALS || full {
+        let distance = |x: &Loss| {
+            x.from_ns
+                .saturating_sub(l.through_ns)
+                .max(l.from_ns.saturating_sub(x.through_ns))
+        };
+        let nearest = losses
+            .iter_mut()
+            .filter(|x| x.source == l.source && x.cause == l.cause)
+            .min_by_key(|x| distance(x));
+        if let Some(old) = nearest {
+            join(old, &l);
+            return;
+        }
+        if l.cause != UNCERTAIN_LOSS && l.cause != POWER_LOSS_GAP {
+            // A single conservative catch-all prevents unbounded source churn.
+            l.source = "*".into();
+            l.cause = "coalesced OTLP loss".into();
+            if let Some(old) = losses
+                .iter_mut()
+                .find(|x| x.source == l.source && x.cause == l.cause)
+            {
+                join(old, &l);
+                return;
+            }
+        }
     }
-    if let Some(old) = losses
-        .iter_mut()
-        .find(|x| x.source == l.source && x.cause == l.cause)
-    {
-        old.from_ns = old.from_ns.min(l.from_ns);
-        old.through_ns = old.through_ns.max(l.through_ns);
-        old.count = old.count.saturating_add(l.count);
-    } else {
-        losses.push(l);
-    }
+    losses.push(l);
+}
+
+fn join(into: &mut Loss, l: &Loss) {
+    into.from_ns = into.from_ns.min(l.from_ns);
+    into.through_ns = into.through_ns.max(l.through_ns);
+    into.count = into.count.saturating_add(l.count);
 }
 
 struct Wal2State {
@@ -394,6 +433,20 @@ struct Wal2State {
 impl Wal2State {
     fn is_dirty(&self) -> bool {
         self.written_offset > self.synced_offset
+    }
+
+    /// Write the frames after the synced offset again, if they read back intact.
+    fn rewrite_unsynced(&mut self) -> io::Result<()> {
+        let len =
+            usize::try_from(self.written_offset - self.synced_offset).map_err(|_| invalid())?;
+        let mut bytes = vec![0; len];
+        self.file.seek(SeekFrom::Start(self.synced_offset))?;
+        self.file.read_exact(&mut bytes)?;
+        if !wal2::frames_intact(&bytes) {
+            return Err(io::Error::other("unsynced raw WAL frames were lost"));
+        }
+        self.file.seek(SeekFrom::Start(self.synced_offset))?;
+        self.file.write_all(&bytes)
     }
 
     fn loss_bytes(&self) -> usize {
@@ -488,6 +541,9 @@ pub struct Writer {
     limits: Limits,
     catalog: Catalog,
     needs_reload: bool,
+    /// The kernel can drop pages that it failed to write, and report the next
+    /// sync as done: what is not synced has to be written again first.
+    sync_failed: bool,
     watermark: Watermark,
     /// Bytes in the directory, if nothing changed it since they were counted.
     used: Cell<Option<u64>>,
@@ -522,7 +578,10 @@ pub(crate) fn boundary(point: &str) -> io::Result<()> {
         assert_ne!(STOP.get(), 0, "interrupted at {point}");
     }
     #[cfg(test)]
-    assert_ne!(CRASH.get(), point, "simulated interruption");
+    assert!(
+        std::thread::panicking() || CRASH.get() != point,
+        "simulated interruption at {point}"
+    );
     #[cfg(test)]
     if FAIL.get() == point {
         return Err(io::Error::other("injected raw publication failure"));
@@ -619,6 +678,7 @@ impl Writer {
             limits,
             catalog: Catalog::default(),
             needs_reload: false,
+            sync_failed: false,
             watermark: Watermark::default(),
             used: Cell::new(None),
             encoded: Cell::new(None),
@@ -688,6 +748,13 @@ impl Writer {
     #[must_use]
     pub fn sync_interval(&self) -> Duration {
         self.sync_interval
+    }
+
+    #[cfg(test)]
+    pub(super) fn republish_for_test(&mut self, b: Budget) {
+        self.transaction(b, |_| Ok(()))
+            .map_err(maintenance_error)
+            .unwrap();
     }
 
     #[cfg(test)]
@@ -1657,20 +1724,14 @@ impl Writer {
             self.promotion = None;
             self.reclaim()?;
         }
-        if let Some(w2) = &mut self.wal2
-            && w2.is_dirty()
-        {
-            w2.file.sync_data()?;
-            w2.synced_offset = w2.written_offset;
-            w2.synced_high = w2.written_high;
-            w2.last_sync = Instant::now();
-            w2.next_sync_deadline = None;
-        }
+        // The proof is kept should sealing fail: what was synced stays so.
+        self.force_sync_wal()?;
         self.transaction(b, |w| w.seal(b, over_cap))
             .map_err(maintenance_error)?;
         if seal {
             self.wal.clear();
             self.wal2 = None;
+            self.sync_failed = false;
             self.update_watermark();
             self.remove_wal2_sidecars()?;
         }
@@ -1810,25 +1871,10 @@ impl Writer {
         if !due {
             return Ok(false);
         }
-        w2.file.sync_data()?;
-        let (hdr_epoch, file_id, new_high, new_offset) = (
-            w2.header_epoch.clone(),
-            w2.file_id,
-            w2.written_high,
-            w2.written_offset,
-        );
-        self.persist_wal2_sync_proof(&hdr_epoch, file_id, new_high, new_offset)?;
-        if let Some(w2) = &mut self.wal2 {
-            w2.synced_offset = new_offset;
-            w2.synced_high = new_high;
-            w2.last_sync = Instant::now();
-            w2.next_sync_deadline = None;
-        }
-        self.update_watermark();
-        Ok(true)
+        self.force_sync_wal()
     }
 
-    /// Force an immediate `fdatasync` on an active `WAL2` segment (used on clean shutdown or strict sync).
+    /// Sync what was written to the active `WAL2` segment, and record the proof.
     pub fn force_sync_wal(&mut self) -> io::Result<bool> {
         if self.needs_reload {
             return Ok(false);
@@ -1839,7 +1885,13 @@ impl Writer {
         if !w2.is_dirty() {
             return Ok(false);
         }
+        if self.sync_failed {
+            w2.rewrite_unsynced()?;
+        }
+        self.sync_failed = true;
         w2.file.sync_data()?;
+        boundary("wal_synced")?;
+        self.sync_failed = false;
         let (hdr_epoch, file_id, new_high, new_offset) = (
             w2.header_epoch.clone(),
             w2.file_id,
@@ -1860,35 +1912,43 @@ impl Writer {
     /// Clean shutdown hook: seal any pending `WAL2` into compact `CLB3` blocks within
     /// `b`'s disk budget, falling back to preserving the synced `WAL2` if sealing
     /// does not fit inside `b`.
+    ///
+    /// # Errors
+    ///
+    /// When some of what was written may not be durable.
     pub fn flush_on_shutdown(&mut self, b: Budget) -> io::Result<()> {
-        if (self.wal2.is_some() || self.m.active_wal.is_some()) && self.compact(b).is_err() {
-            let _ = self.force_sync_wal();
-            let synced_info = if let Some(w2) = &mut self.wal2
-                && w2.file.sync_data().is_ok()
-            {
-                w2.synced_offset = w2.written_offset;
-                w2.synced_high = w2.written_high;
-                w2.last_sync = Instant::now();
-                w2.next_sync_deadline = None;
-                w2.dirty_marker_written = false;
-                Some((
-                    w2.header_epoch.clone(),
-                    w2.file_id,
-                    w2.synced_high,
-                    w2.synced_offset,
-                ))
-            } else {
-                None
-            };
-            if let Some((hdr_epoch, file_id, sh, so)) = synced_info {
-                let _ = self.persist_wal2_sync_proof(&hdr_epoch, file_id, sh, so);
-                self.update_watermark();
-                let _ = fs::remove_file(self.root.join(WAL2_ACTIVE_MARKER));
-                let _ = secure::sync_dir(&self.root);
-                self.used.set(None);
-            }
+        if (self.wal2.is_some() || self.m.active_wal.is_some())
+            && let Err(e) = self.compact(b)
+        {
+            return self.sync_on_shutdown().map_err(|_| e);
         }
         Ok(())
+    }
+
+    /// Clean shutdown without room to seal: what was written stays in the
+    /// `WAL2` segment, and is synced.
+    ///
+    /// # Errors
+    ///
+    /// When some of what was written may not be durable.
+    pub fn sync_on_shutdown(&mut self) -> io::Result<()> {
+        self.force_sync_wal()?;
+        if self.needs_reload || (self.wal2.is_none() && self.m.active_wal.is_some()) {
+            return Err(io::Error::other("raw metrics were not recovered"));
+        }
+        self.retire_dirty_marker()
+    }
+
+    /// Record that all of the active `WAL2` segment is synced.
+    fn retire_dirty_marker(&mut self) -> io::Result<()> {
+        if let Some(w2) = &mut self.wal2 {
+            w2.dirty_marker_written = false;
+        }
+        self.used.set(None);
+        match fs::remove_file(self.root.join(WAL2_ACTIVE_MARKER)) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => secure::sync_dir(&self.root),
+        }
     }
 
     /// Whether a past partition no longer receives records. Those that arrive
@@ -2127,7 +2187,8 @@ impl Writer {
             let mut batch_identities: Vec<Arc<Identity>> = Vec::new();
             let mut newly_admitted_ids: Vec<Arc<Identity>> = Vec::new();
             let mut batch_losses: Vec<Loss> = Vec::new();
-            let mut partitions = BTreeSet::new();
+            let mut member_ends: Vec<usize> = Vec::new();
+            let mut touched = BTreeSet::new();
             let prior_count = self.wal2.as_ref().map_or(0, |w| w.count);
             let mut pending = self.wal2.as_ref().map_or(0, |w| w.mem_bytes);
             let other_resident =
@@ -2154,6 +2215,8 @@ impl Writer {
                     && (outcomes.is_empty() || pending < pending_stop)
                 {
                     let mut result = Outcome::default();
+                    // The bound is that of a request, not of those it is grouped with.
+                    let mut partitions = BTreeSet::new();
                     let mut handle_point = |w: &mut Self,
                                             losses_out: &mut Vec<Loss>,
                                             i: usize,
@@ -2249,6 +2312,8 @@ impl Writer {
                         }
                     }
                     outcomes.push(result);
+                    touched.append(&mut partitions);
+                    member_ends.push(batch_rows.len());
                 }
                 Ok(())
             })();
@@ -2293,7 +2358,8 @@ impl Writer {
                         .iter()
                         .map(|id| (id.id, id.text.as_ref()))
                         .collect();
-                    w2.encoder.encode_batch(&batch_rows, &id_refs)?;
+                    w2.encoder
+                        .encode_batch(&batch_rows, &id_refs, &member_ends)?;
                 }
                 if !batch_losses.is_empty() {
                     w2.encoder.encode_losses(&batch_losses)?;
@@ -2383,14 +2449,13 @@ impl Writer {
             let quiet = self.quiet_ns;
             self.touched
                 .retain(|_, t| (*t..t.saturating_add(quiet)).contains(&b.now_ns));
-            for (_, partition) in partitions {
+            for (_, partition) in touched {
                 self.touched.insert(partition, b.now_ns);
             }
 
             let new_offset = write_offset + frame_len as u64;
             let mut added_delta = 0usize;
-            let mut sync_failed: Option<io::Error> = None;
-            let mut synced_proof: Option<(String, u64, u64, u64)> = None;
+            let mut should_sync = false;
             if let Some(w2) = self.wal2.as_mut() {
                 w2.encoder.commit_defs();
                 w2.encoder.release_scratch(scratch_keep);
@@ -2411,7 +2476,7 @@ impl Writer {
                 }
 
                 let now_inst = Instant::now();
-                let should_sync = if effective_sync_interval.is_zero() {
+                should_sync = if effective_sync_interval.is_zero() {
                     true
                 } else {
                     let target = now_inst + effective_sync_interval;
@@ -2419,39 +2484,14 @@ impl Writer {
                     w2.next_sync_deadline = Some(deadline);
                     now_inst >= deadline
                 };
-                if should_sync {
-                    let sres = w2.file.sync_data().and_then(|()| boundary("wal_synced"));
-                    if let Err(e) = sres {
-                        sync_failed = Some(e);
-                    } else {
-                        w2.synced_offset = w2.written_offset;
-                        w2.synced_high = w2.written_high;
-                        w2.last_sync = Instant::now();
-                        w2.next_sync_deadline = None;
-                        synced_proof = Some((
-                            w2.header_epoch.clone(),
-                            w2.file_id,
-                            w2.synced_high,
-                            w2.synced_offset,
-                        ));
-                    }
-                }
             }
             if added_delta > 0 {
                 self.added(added_delta);
             }
-            if let Some(e) = sync_failed {
+            if should_sync && let Err(e) = self.force_sync_wal() {
                 self.needs_reload = true;
                 let _ = self.reload(b.now_ns);
                 return Err(WriteError::Visible(e));
-            }
-            if let Some((hdr_epoch, file_id, sh, so)) = synced_proof {
-                if let Err(e) = self.persist_wal2_sync_proof(&hdr_epoch, file_id, sh, so) {
-                    self.needs_reload = true;
-                    let _ = self.reload(b.now_ns);
-                    return Err(WriteError::Visible(e));
-                }
-                self.update_watermark();
             }
             self.wal.append(&mut batch_rows);
 
@@ -2494,25 +2534,8 @@ fn maintenance_error(e: WriteError) -> io::Error {
 
 impl Drop for Writer {
     fn drop(&mut self) {
-        if let Some(w2) = &mut self.wal2
-            && w2.file.sync_data().is_ok()
-        {
-            if w2.header_epoch == self.m.epoch
-                && let Ok(proof) = wal2::encode_sync_proof(
-                    &w2.header_epoch,
-                    w2.file_id,
-                    w2.written_high,
-                    w2.written_offset,
-                )
-            {
-                let _ = secure::atomic_write_evidence(
-                    &self.root.join(WAL2_SYNCED_PROOF),
-                    &proof,
-                    self.access,
-                );
-            }
-            let _ = fs::remove_file(self.root.join(WAL2_ACTIVE_MARKER));
-            let _ = secure::sync_dir(&self.root);
+        if !self.needs_reload && self.wal2.is_some() && self.force_sync_wal().is_ok() {
+            let _ = self.retire_dirty_marker();
         }
     }
 }

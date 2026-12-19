@@ -349,14 +349,16 @@ impl Checked {
             .matchers
             .iter()
             .enumerate()
-            .all(|(j, m)| {
-                let v = l.get(&m.key).map_or("", String::as_str);
-                match m.op.as_str() {
-                    "=" => v == m.value,
-                    "!=" => v != m.value,
-                    _ => self.patterns[&(i, j)].is_match(v) == (m.op == "=~"),
-                }
-            })
+            .all(|(j, m)| self.accepts((i, j), l.get(&m.key).map_or("", String::as_str)))
+    }
+    /// Whether one matcher of a selector accepts a label value.
+    fn accepts(&self, (i, j): (usize, usize), v: &str) -> bool {
+        let m = &self.plan.nodes[i].matchers[j];
+        match m.op.as_str() {
+            "=" => v == m.value,
+            "!=" => v != m.value,
+            _ => self.patterns[&(i, j)].is_match(v) == (m.op == "=~"),
+        }
     }
     fn infer(&self, catalog: &BTreeMap<usize, (Kind, String)>) -> Result<Vec<MetricType>> {
         use Element::{Histogram, Number, Unknown};

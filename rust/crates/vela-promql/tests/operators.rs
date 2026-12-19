@@ -889,3 +889,208 @@ fn answers_do_not_depend_on_the_number_of_threads() {
     assert!(truncated[0] == 0 && truncated[1..].iter().all(|n| *n > 2));
     assert!(refused > 0);
 }
+
+/// The limit can be met between two series. What was loaded can still be run.
+#[test]
+fn a_series_over_the_limit_ends_the_answer() {
+    let mut plan = compile("sum(x) + sum({__name__=~\"x|y\"})").unwrap().plan;
+    plan.limits.max_selected_series = 2;
+    let c = plan.check().unwrap();
+    let pace = Pacer::new(Limits::default().resolve().unwrap(), false);
+    let rows = ["a", "b", "c"].map(|id| point("x", id, 14, 1));
+    let mut data = Dataset::default();
+    data.load(&c, rows, &pace).unwrap();
+    let grid = Grid {
+        from_ms: 15_000,
+        to_ms: 15_000,
+        step_ms: 1000,
+    };
+    let out = c.run(grid, &data, &pace).unwrap();
+    assert!(out.truncated && out.coverage == Coverage::Partial);
+}
+
+/// A tick only has the last sample. What ended or began again between two ticks
+/// has to be seen all the same.
+#[test]
+fn counters_of_a_subquery_do_not_bridge_what_ended() {
+    let at = |ms: u64, v| {
+        let mut p = point("c", "a", 0, v);
+        p.event_ns = ms * 1_000_000;
+        p
+    };
+    let mut end = at(13_500, 0);
+    end.value = V::Stale;
+    end.flags = 1;
+    let rows = [at(13_000, 100), end, at(14_000, 5), at(15_000, 7)];
+    expect(
+        &rows,
+        &[
+            ("increase(c[2s:1s])", 2.),
+            ("increase(c[2s])", 2.),
+            ("resets(c[2s:1s])", 0.),
+            (
+                "increase(label_replace(c,\"z\",\"1\",\"id\",\"a\")[2s:1s])",
+                2.,
+            ),
+            ("max_over_time(c[3s:1s])", 100.),
+        ],
+    );
+    // The start is before the tick of the sample that it follows.
+    let mut began = at(14_700, 50);
+    began.start_ns = 13_500_000_000;
+    let rows = [at(13_200, 5), began];
+    expect(
+        &rows,
+        &[
+            ("increase(c[1s:1s])", 50.),
+            ("increase(c[2s])", 50.),
+            ("resets(c[1s:1s])", 1.),
+        ],
+    );
+}
+
+#[test]
+fn a_scrape_only_proves_the_absence_of_what_it_could_bring() {
+    let rows: Vec<_> = [
+        ("scrape_interval_ms", 5000),
+        ("scrape_expected_ms", 15000),
+        ("up", 1),
+        ("scrape_complete", 1),
+    ]
+    .into_iter()
+    .map(|(name, x)| {
+        let mut p = point(name, "a", 15, x);
+        let s = Arc::make_mut(&mut p.series);
+        s.service = "prometheus".into();
+        s.scope = "vela.pull".into();
+        s.labels = [("target_id".into(), json!("a"))].into();
+        p
+    })
+    .collect();
+    for (matcher, proven) in [
+        ("__service__=\"prometheus\"", true),
+        ("__service__=~\"prom.*\"", true),
+        ("__service__!=\"other\"", true),
+        ("__scope__!~\"other.*\"", true),
+        ("__service__=\"other\"", false),
+        ("__service__!=\"prometheus\"", false),
+        ("__service__!~\"prom.*\"", false),
+        ("__service__=~\"other\"", false),
+        ("__scope__!=\"vela.pull\"", false),
+        ("__scope__=~\"other\"", false),
+    ] {
+        let out = execute(&format!("absent(x{{{matcher}}})"), &rows).unwrap();
+        assert_eq!(out.coverage == Coverage::Complete, proven, "{matcher}");
+        assert_eq!(out.steps[0].rows.len(), usize::from(proven), "{matcher}");
+    }
+}
+
+/// Explicit histograms can come with a count and a sum only.
+#[test]
+fn histograms_without_buckets_keep_their_counts() {
+    let hist = |id: &str, t, count, buckets: Vec<u64>| {
+        let mut p = point("h", id, t, 0);
+        Arc::make_mut(&mut p.series).kind = Kind::Explicit(Temporality::Cumulative);
+        p.value = V::Explicit(Box::new(ExplicitHistogram {
+            count,
+            sum: Some(count as f64 / 2.),
+            min: None,
+            max: None,
+            bounds: vec![],
+            bucket_counts: buckets,
+        }));
+        p
+    };
+    let rows = [
+        hist("a", 12, 3, vec![]),
+        hist("a", 14, 8, vec![]),
+        hist("b", 12, 1, vec![]),
+        hist("b", 14, 5, vec![]),
+    ];
+    expect(
+        &rows,
+        &[
+            ("histogram_count(sum(h))", 13.),
+            ("histogram_sum(sum(h))", 6.5),
+            ("histogram_count(avg(h))", 6.5),
+            ("histogram_count(sum(increase(h[5s])))", 9.),
+            ("histogram_count(sum(increase(h[5s:1s])))", 9.),
+            ("count(h)", 2.),
+        ],
+    );
+    // A single bucket has no bounds either, but its count is known.
+    let mixed = [hist("a", 14, 8, vec![]), hist("b", 14, 5, vec![5])];
+    let out = execute("sum(h)", &mixed).unwrap();
+    assert!(out.reasons.contains("incompatible_histogram"));
+    assert!(out.steps[0].rows.is_empty());
+}
+
+#[test]
+fn the_highest_quantile_is_in_the_last_bucket() {
+    for (seconds, counts) in (1..60).flat_map(|s| [(s, [3, 5, 11]), (s, [1, 7, 0])]) {
+        let hist = |t, counts: Vec<u64>| {
+            let mut p = point("h", "a", t, 0);
+            Arc::make_mut(&mut p.series).kind = Kind::Explicit(Temporality::Cumulative);
+            p.event_ns = 15_000_000_000 - t * 100_000_000;
+            p.value = V::Explicit(Box::new(ExplicitHistogram {
+                count: counts.iter().sum(),
+                sum: None,
+                min: None,
+                max: None,
+                bounds: vec![1., 2., 4.],
+                bucket_counts: counts,
+            }));
+            p
+        };
+        let last = hist(0, vec![counts[0], counts[1], counts[2], 0]);
+        let rows = [hist(seconds, vec![0; 4]), last];
+        let high = if counts[2] > 0 { 4. } else { 2. };
+        expect(&rows, &[("histogram_quantile(1,rate(h[10s]))", high)]);
+    }
+}
+
+/// Nothing but NaN is not infinite.
+#[test]
+fn a_nan_is_neither_the_least_nor_the_greatest() {
+    let double = |id: &str, t, x: f64| {
+        let mut p = point("x", id, t, 0);
+        p.value = V::Double(x.to_bits());
+        p
+    };
+    let value = |expr: &str, rows: &[Sample]| {
+        let out = execute(expr, rows).unwrap();
+        out.steps[0].rows[0].samples[0].value
+    };
+    for nan in [f64::NAN, -f64::NAN] {
+        let only = [double("a", 13, nan), double("a", 14, nan)];
+        for expr in [
+            "min(x)",
+            "max(x)",
+            "min_over_time(x[5s])",
+            "max_over_time(x[5s])",
+            "max(max_over_time(x[5s]))",
+            "min(min_over_time(x[5s]))",
+            "clamp(x,1,2)",
+            "clamp_min(x,1)",
+            "clamp_max(x,1)",
+        ] {
+            assert!(value(expr, &only).is_nan(), "{expr}");
+        }
+        let some = [
+            double("a", 14, nan),
+            double("b", 14, 3.),
+            double("c", 14, -2.),
+        ];
+        expect(
+            &some,
+            &[
+                ("min(x)", -2.),
+                ("max(x)", 3.),
+                ("topk(1,x)", 3.),
+                ("bottomk(1,x)", -2.),
+                ("quantile(1,x)", 3.),
+                ("quantile(0.5,x)", -2.),
+            ],
+        );
+    }
+}

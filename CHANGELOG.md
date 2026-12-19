@@ -125,6 +125,37 @@ shares one lockstep version.
 
 ### Fixed
 
+- After a power loss, a log or trace file that was shorter than its newest recorded
+  length was not read at all. The part that had been synced is read again, and the
+  loss is reported.
+- With `sync_interval = "0s"`, a log or trace request whose sync failed was still
+  answered with 200. It gets a non-retryable 500. `vela serve` exits with an error
+  if the last sync at shutdown failed, where it reported a clean drain.
+- A raw metric sync that failed once could be taken for done when it was tried
+  again, although the kernel had dropped the data. A failed seal could also keep
+  the durable position from moving on.
+- Background compression no longer replaces a segment whose records differ from the
+  raw file of the same generation.
+- Requests for metrics that are committed together no longer share the limit of 128
+  partitions, and each has its own frame in the write-ahead log.
+- Two separate losses of one source no longer count as a loss of all the time in
+  between. Retention of a raw file records the time of its newest record, not that of
+  the last write to it. A query of recent metrics is not charged for the
+  records of other series.
+- Queries report a damaged search filter that they had to ignore, and list a directory
+  again if a file was sealed meanwhile.
+- `--filter` compares integers and doubles exactly. Beyond 2^53 unequal numbers could
+  be equal.
+- `vela metrics query` with more matching series than its limit could panic.
+- Counter functions over a subquery bridged the end of a series, or missed a
+  restart, if it was between two steps.
+- `absent()` took a healthy scrape as proof for services that it does not collect,
+  if the service was excluded with `!=`, `=~` or `!~`.
+- `sum` and `avg` of histograms without buckets lost their counts, and
+  `histogram_quantile(1, ...)` of a rate could have no answer.
+- The minimum and maximum of nothing but NaN are NaN, not infinite. `topk`,
+  `bottomk` and `quantile` no longer depend on the sign of a NaN, and `clamp` keeps
+  it.
 - Raw metrics could lose a block of acknowledged samples when the server restarted.
   While blocks were merged, a new block could get the name of a file that the
   merge wrote next. The next start reported the lost samples as a damaged frame.

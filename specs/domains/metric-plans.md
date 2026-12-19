@@ -47,10 +47,12 @@ in checked wide arithmetic before conversion. `increase` returns that
 sum and `rate` divides by actual elapsed seconds, without extrapolation
 (VictoriaMetrics-aligned). Require two distinct usable times. Collapse
 equal-time ties by last sequence for evaluation. Never bridge stale
-boundaries. Report lost predecessors and arithmetic overflow explicitly.
+boundaries, also not between the ticks of a subquery. Report lost predecessors and arithmetic overflow explicitly.
 Count value transitions with `changes` and counter restarts with `resets`.
 Use least-squares gauge regression over actual timestamps for
-`predict_linear`, requiring two distinct times.
+`predict_linear`, requiring two distinct times. A NaN is the minimum or
+maximum only of nothing but NaN, comes last in `topk` and `bottomk`, and
+stays NaN in `clamp`.
 
 Support `histogram_quantile` over classic cumulative bucket vectors,
 assembled explicit and exponential histograms, including per-bucket
@@ -64,6 +66,10 @@ with a reason. Never silently discard incompatible contributions.
 - Verified-by: `test:rust/crates/vela-promql/tests/operators.rs::brute_force_distributions_and_host_signals_v1`
 - Verified-by: `test:rust/crates/vela-promql/tests/operators.rs::distributions_and_schema_changes`
 - Verified-by: `test:rust/crates/vela-promql/tests/operators.rs::classic_reset_is_shared_before_aggregation`
+- Verified-by: `test:rust/crates/vela-promql/tests/operators.rs::counters_of_a_subquery_do_not_bridge_what_ended`
+- Verified-by: `test:rust/crates/vela-promql/tests/operators.rs::histograms_without_buckets_keep_their_counts`
+- Verified-by: `test:rust/crates/vela-promql/tests/operators.rs::the_highest_quantile_is_in_the_last_bucket`
+- Verified-by: `test:rust/crates/vela-promql/tests/operators.rs::a_nan_is_neither_the_least_nor_the_greatest`
 - Verified-by: `test:rust/crates/vela-compute/src/metric/eval/fused.rs::the_answer_is_that_of_the_general_evaluation`
 
 ### req-p2e003: Evidence-aware absence
@@ -79,6 +85,7 @@ ticks. A complete scrape can prove disappearance. A stale marker alone,
 push silence or failed scrape cannot. Unknown evidence cannot advance
 pending or clearing timers or resolve a firing episode.
 - Verified-by: `test:rust/crates/vela-promql/tests/operators.rs::absence_needs_complete_ticks`
+- Verified-by: `test:rust/crates/vela-promql/tests/operators.rs::a_scrape_only_proves_the_absence_of_what_it_could_bring`
 - Verified-by: `test:rust/crates/vela-promql/tests/operators.rs::stale_push_and_dependency_gaps_do_not_prove_absence`
 - Verified-by: `test:rust/crates/vela-promql/tests/operators.rs::captured_pressure_and_gap_oracle_v1`
 - Verified-by: `test:rust/crates/vela-cli/tests/compute.rs::metric_expected_keys_require_verified_membership`

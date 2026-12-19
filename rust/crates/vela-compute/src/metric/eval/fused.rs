@@ -8,6 +8,7 @@
 use super::{
     BTreeSet, COUNTER, ControlFlow, Coverage, EXHAUSTED, Grid, Input, Interner, Labels, Observed,
     Output, Point, Quality, Range, Result, Rollup, Row, SPEED, Samples, Step, WINDOWS, Window, ops,
+    ops::{greatest, least},
     sort_key, with_pool,
 };
 
@@ -35,8 +36,7 @@ impl Reduce {
     }
     fn start(self) -> f64 {
         match self {
-            Self::Min => f64::INFINITY,
-            Self::Max => f64::NEG_INFINITY,
+            Self::Min | Self::Max => f64::NAN,
             // What a sum of nothing is, which can be a negative zero.
             _ => std::iter::empty::<f64>().sum(),
         }
@@ -44,8 +44,8 @@ impl Reduce {
     fn add(self, all: f64, x: f64) -> f64 {
         match self {
             Self::Sum | Self::Avg => all + x,
-            Self::Min => all.min(x),
-            Self::Max => all.max(x),
+            Self::Min => least(all, x),
+            Self::Max => greatest(all, x),
             Self::Count => all,
         }
     }

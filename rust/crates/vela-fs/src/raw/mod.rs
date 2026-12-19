@@ -843,7 +843,7 @@ fn scan(
                     }
                 }
                 wal2_bounds.samples = scanned.rows.len() as u64;
-                wal2_bounds.decoded_bytes = scanned.total_payload_bytes;
+                wal2_bounds.decoded_bytes = scanned.selected_payload_bytes;
                 wal2_bounds.frame_bytes = scanned.valid_end;
                 wal2_last_seq = scanned.last_seq;
                 wal2_valid_end = scanned.valid_end;
@@ -877,10 +877,17 @@ fn scan(
                 wal2::read_sync_proof(&root, &m.epoch, active.file)
                     .map(|(ph, po)| (active.base_sequence, ph, po))
             });
+        // A crash can leave a manifest that is ahead of the proof.
+        let manifest_high = m
+            .active_wal
+            .as_ref()
+            .filter(|active| active.epoch.is_none())
+            .and_then(|active| m.synced_high.filter(|high| *high >= active.base_sequence));
         let lost_proof_synced = !damaged
-            && active_proof.is_some_and(|(base, ph, po)| {
-                (ph >= base && wal2_last_seq < ph) || wal2_valid_end < po
-            });
+            && (manifest_high.is_some_and(|high| wal2_last_seq < high)
+                || active_proof.is_some_and(|(base, ph, po)| {
+                    (ph >= base && wal2_last_seq < ph) || wal2_valid_end < po
+                }));
         if lost_proof_synced {
             wal2_torn_tail = true;
             damaged = true;

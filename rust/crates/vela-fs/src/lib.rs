@@ -1304,8 +1304,8 @@ struct Aggregation<'a> {
 }
 
 impl scan::Visit<Observed> for Aggregation<'_> {
-    fn select(&mut self, blocks: &blocks::Blocks, pace: &Pacer) -> Vec<usize> {
-        let selected = blocks.select(&self.groups.spec.filter, Some(pace));
+    fn select(&mut self, blocks: &blocks::Blocks, pace: &Pacer, damaged: &mut bool) -> Vec<usize> {
+        let selected = blocks.select(&self.groups.spec.filter, Some(pace), damaged);
         if !selected.contains(&true) {
             self.pruned += 1;
             return Vec::new();
@@ -1731,8 +1731,9 @@ pub fn probe_matching_span_ids(
             reader
         } else {
             match layout::open_active_bounded(&file.path) {
-                Ok((bounded, _)) => {
+                Ok((bounded, expected)) => {
                     deferred = false;
+                    res.incomplete |= expected.is_some_and(|len| len > bounded.limit());
                     Box::new(BufReader::new(bounded))
                 }
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {

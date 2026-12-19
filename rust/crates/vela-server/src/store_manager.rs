@@ -291,6 +291,14 @@ impl IngestOutcome {
             && (self.retryable_storage_failure || (self.storage_failed > 0 && self.accepted == 0))
     }
 
+    /// Records that readers see already, but that a crash could still take.
+    fn set_unsynced(&mut self, signal: &str) {
+        if !self.nonretryable_storage_failure {
+            self.nonretryable_storage_failure = true;
+            self.error_message = Some(format!("local {signal} sync failed after the append"));
+        }
+    }
+
     fn set_error(&mut self, msg: impl Into<String>) {
         if self.error_message.is_none() {
             self.error_message = Some(msg.into());
@@ -893,6 +901,8 @@ struct CompiledStreamOverride {
 pub struct StreamManager {
     pub(crate) limits: Arc<Limits>,
     raw: Mutex<raw::Writer>,
+    #[cfg(test)]
+    pub(crate) fail_sync: AtomicBool,
     series: Mutex<SeriesCache>,
     metric_queue: MetricQueue,
     raw_watermark: raw::Watermark,
@@ -1227,6 +1237,8 @@ impl StreamManager {
             limits: Arc::clone(&limits),
             raw_watermark: raw.watermark(),
             raw: Mutex::new(raw),
+            #[cfg(test)]
+            fail_sync: AtomicBool::new(false),
             series: Mutex::default(),
             metric_queue: MetricQueue::default(),
             retention,
@@ -1443,7 +1455,8 @@ impl StreamManager {
     /// Close writer admission under the pool mutexes, then take and drop all open
     /// `AsyncLogWriter`s inside bounded blocking shutdown teardown so late requests cannot
     /// reopen writers and joins never run unbounded on the async caller (#5, R7#21).
-    pub fn close_writers(&self) {
+    /// Returns whether all that was accepted is durable.
+    pub fn close_writers(&self) -> bool {
         self.writers_closed.store(true, Ordering::Release);
         let evict_guard = self
             .evict_lock
@@ -1471,6 +1484,16 @@ impl StreamManager {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         drop(metrics_sync);
         drop(evict_guard);
+        let mut durable = true;
+        for writer in log_writers.iter().chain(&trace_writers) {
+            if let Err(err) = writer.close() {
+                eprintln!(
+                    "vela serve warning: final sync of {} failed: {err}",
+                    writer.dir().display()
+                );
+                durable = false;
+            }
+        }
         if let Ok(mut raw) = self.raw.lock() {
             let now = now_epoch_ms();
             let now_ns = now.saturating_mul(1_000_000);
@@ -1498,17 +1521,20 @@ impl StreamManager {
                             .saturating_sub(self.metrics_max_age_ms)
                             .saturating_mul(1_000_000),
                     };
-                    if raw.flush_on_shutdown(budget).is_err() {
-                        let _ = raw.force_sync_wal();
-                    }
+                    durable &= raw.flush_on_shutdown(budget).is_ok();
                 }
-                _ => {
-                    let _ = raw.force_sync_wal();
-                }
+                _ => durable &= raw.sync_on_shutdown().is_ok(),
             }
+        } else {
+            durable = false;
         }
         drop(log_writers);
         drop(trace_writers);
+        #[cfg(test)]
+        if self.fail_sync.load(Ordering::Relaxed) {
+            return false;
+        }
+        durable
     }
 
     /// Mark `disk_acct` dirty (`needs_reconcile = true`) and bump `write_gen` atomically when an
@@ -2205,8 +2231,12 @@ impl StreamManager {
                 );
                 let mut all_group_accepted = true;
                 for (record, item_out) in records.into_iter().zip(outcomes) {
+                    if item_out == WriteOutcome::Unsynced {
+                        all_group_accepted = false;
+                        outcome.set_unsynced("log");
+                    }
                     match item_out {
-                        WriteOutcome::Accepted => {
+                        WriteOutcome::Accepted | WriteOutcome::Unsynced => {
                             self.logs_accepted.fetch_add(1, Ordering::Relaxed);
                             outcome.accepted += 1;
                             if let Some((service, def, record)) = record
@@ -2654,8 +2684,11 @@ impl StreamManager {
                     &mut disk_guard,
                 );
                 for (item_out, record) in outcomes.into_iter().zip(records) {
+                    if item_out == WriteOutcome::Unsynced {
+                        outcome.set_unsynced("trace");
+                    }
                     match item_out {
-                        WriteOutcome::Accepted => {
+                        WriteOutcome::Accepted | WriteOutcome::Unsynced => {
                             if let (Some(worker), Some((def, record))) = (&self.compute, record) {
                                 worker.send(vela_compute::Signal::Span, def, Arc::new(record));
                             }
@@ -5013,12 +5046,25 @@ impl StreamManager {
         } else {
             writer.write_lines_sync(items)
         };
+        #[cfg(test)]
+        let (outcomes, log_pos) = if self.fail_sync.load(Ordering::Relaxed) {
+            let unsynced = |o| match o {
+                WriteOutcome::Accepted => WriteOutcome::Unsynced,
+                other => other,
+            };
+            (outcomes.into_iter().map(unsynced).collect(), None)
+        } else {
+            (outcomes, log_pos)
+        };
         let mut uncommitted: Option<Arc<AsyncLogWriter>> = None;
         {
             let mut pool = pool_mutex
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if outcomes.iter().any(|o| matches!(o, WriteOutcome::Accepted)) {
+            if outcomes
+                .iter()
+                .any(|o| matches!(o, WriteOutcome::Accepted | WriteOutcome::Unsynced))
+            {
                 pool.provisional_refs.remove(dest_key);
                 pool.created_dirs.remove(dest_key);
             } else if opened_fresh
@@ -5626,6 +5672,34 @@ mod tests {
                 }
             }
         }
+        drop(mgr);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Such records are there, so an exporter must not send them again, but a
+    /// crash could take them, so the request has failed.
+    #[test]
+    fn records_that_were_not_synced_fail_the_request_for_good() {
+        let dir = std::env::temp_dir().join(format!("vela-unsynced-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mgr = StreamManager::open(&test_cfg(&dir), None).unwrap();
+        let def = Arc::new(Definition::service("shop"));
+        let record = || LogRecord {
+            received_unix_nano: now_epoch_ms() * 1_000_000,
+            body: Some("a".into()),
+            ..Default::default()
+        };
+        mgr.fail_sync.store(true, Ordering::Relaxed);
+        let out = mgr.ingest_logs(vec![(Arc::clone(&def), record())]);
+        assert_eq!((out.accepted, out.storage_failed), (1, 0));
+        assert!(out.nonretryable_storage_failure && !out.should_retry());
+        assert_eq!(out.log_position, None);
+        mgr.fail_sync.store(false, Ordering::Relaxed);
+        let out = mgr.ingest_logs(vec![(def, record())]);
+        assert!(!out.nonretryable_storage_failure);
+        assert!(out.log_position.is_some());
+        mgr.fail_sync.store(true, Ordering::Relaxed);
+        assert!(!mgr.close_writers());
         drop(mgr);
         fs::remove_dir_all(dir).unwrap();
     }

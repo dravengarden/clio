@@ -16,7 +16,7 @@ use vela_core::raw::{Kind, SampleValue as V};
 pub(super) const MAGIC: [u8; 4] = *b"WAL2";
 pub(super) const VERSION: u16 = 2;
 pub(super) const HEADER_LEN: usize = 36;
-const FRAME_HEADER_LEN: usize = 9;
+pub(super) const FRAME_HEADER_LEN: usize = 9;
 const SYNC_PROOF_MAGIC: [u8; 4] = *b"W2SP";
 pub(super) const SYNC_PROOF_LEN: usize = 48;
 
@@ -268,10 +268,13 @@ impl Encoder {
     /// Encode new `SeriesDef` entries (strictly before `SampleBatch`) and a `SampleBatch`
     /// frame for `rows` (which must have strictly contiguous sequences `seq_base..`).
     /// `identities` must have the exact same length as `rows`, providing `(hash, canonical_bytes)`.
+    /// `ends` are the ascending ends of the requests in `rows`: no frame has
+    /// rows of two, so a torn frame only loses those of one request.
     pub(super) fn encode_batch(
         &mut self,
         rows: &[Record],
         identities: &[(Hash, &[u8])],
+        ends: &[usize],
     ) -> io::Result<()> {
         if rows.is_empty() || rows.len() != identities.len() {
             return Err(invalid());
@@ -328,11 +331,14 @@ impl Encoder {
         // 2. Encode SampleBatch in chunks bounded below MAX_FRAME.
         // Group consecutive rows that share received_ns (normally the entire request!).
         let mut start = 0;
+        let mut ends = ends.iter().copied().peekable();
         while start < rows.len() {
+            while ends.next_if(|e| *e <= start).is_some() {}
+            let limit = ends.peek().map_or(rows.len(), |e| rows.len().min(*e));
             let recv = rows[start].sample.received_ns;
             let mut end = start + 1;
             let mut est_bytes = 64usize;
-            while end < rows.len()
+            while end < limit
                 && rows[end].sample.received_ns == recv
                 && rows[end].sequence == rows[end - 1].sequence.wrapping_add(1)
             {
@@ -640,8 +646,8 @@ pub(super) struct Scanned {
     pub last_seq: u64,
     /// Total valid samples across all `SampleBatch` frames in the prefix (including filtered-out).
     pub total_count: u64,
-    /// Total decoded payload bytes scanned.
-    pub total_payload_bytes: u64,
+    /// Payload bytes of the frames that have a selected series or sample.
+    pub selected_payload_bytes: u64,
     /// Min/max `event_ns` across all valid samples (`u64::MAX, 0` if empty).
     pub min_ns: u64,
     pub max_ns: u64,
@@ -682,7 +688,7 @@ pub(super) fn scan(
             first_seq: 0,
             last_seq: 0,
             total_count: 0,
-            total_payload_bytes: 0,
+            selected_payload_bytes: 0,
             min_ns: u64::MAX,
             max_ns: 0,
             valid_end: 0,
@@ -704,7 +710,7 @@ pub(super) fn scan(
         first_seq: 0,
         last_seq: 0,
         total_count: 0,
-        total_payload_bytes: 0,
+        selected_payload_bytes: 0,
         min_ns: u64::MAX,
         max_ns: 0,
         valid_end: offset,
@@ -777,6 +783,7 @@ pub(super) fn scan(
             break;
         }
 
+        let (defs, rows) = (series_table.len(), out.rows.len());
         let decode_res = match kind {
             KIND_SERIES_DEF => decode_series_def(
                 &payload,
@@ -808,12 +815,35 @@ pub(super) fn scan(
             out.saw_torn_tail = true;
             break;
         }
-        out.total_payload_bytes = out.total_payload_bytes.saturating_add(payload_len as u64);
+        if out.rows.len() > rows || series_table[defs..].iter().any(|s| s.series.is_some()) {
+            out.selected_payload_bytes = out
+                .selected_payload_bytes
+                .saturating_add(payload_len as u64);
+        }
         offset += FRAME_HEADER_LEN as u64 + payload_len as u64;
         out.valid_end = offset;
     }
 
     Ok(out)
+}
+
+/// Whether `bytes` is a run of complete frames with valid checksums.
+pub(super) fn frames_intact(mut bytes: &[u8]) -> bool {
+    while !bytes.is_empty() {
+        let Some((header, rest)) = bytes.split_at_checked(FRAME_HEADER_LEN) else {
+            return false;
+        };
+        let len = u32::from_le_bytes(header[..4].try_into().unwrap()) as usize;
+        let crc = u32::from_le_bytes(header[5..9].try_into().unwrap());
+        let Some((payload, rest)) = rest.split_at_checked(len) else {
+            return false;
+        };
+        if len == 0 || crc32c_append(crc32c(&header[..5]), payload) != crc {
+            return false;
+        }
+        bytes = rest;
+    }
+    true
 }
 
 struct WalSeriesEntry {

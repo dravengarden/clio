@@ -726,7 +726,7 @@ fn get<'a>(rec: &'a Row, path: &Path) -> Option<Val<'a>> {
         Path::Code => Val::Str(rec.code.as_deref()?.into()),
         Path::Id => Val::Str(rec.id.as_deref()?.into()),
         Path::TraceId => Val::Str(rec.trace_id.as_deref()?.into()),
-        Path::Ts => Val::Num(rec.ts_ms as f64),
+        Path::Ts => Val::Int(rec.ts_ms.into()),
         Path::ServiceId => {
             if let Some(sid) = rec.vela_service_id.as_deref() {
                 Val::Str(sid.into())
@@ -789,6 +789,20 @@ fn cmp_ord(op: Op, ord: std::cmp::Ordering) -> bool {
     }
 }
 
+/// Compare without rounding the integer, as a double only holds 53 bits.
+fn cmp_int_num(int: i128, num: f64) -> Option<std::cmp::Ordering> {
+    const END: f64 = 1.701_411_834_604_692_3e38; // 2^127
+    if num >= END {
+        return Some(std::cmp::Ordering::Less);
+    }
+    if num < -END {
+        return Some(std::cmp::Ordering::Greater);
+    }
+    let whole = num.trunc();
+    let rest = 0.0.partial_cmp(&(num - whole))?;
+    Some(int.cmp(&(whole as i128)).then(rest))
+}
+
 fn cmp_value(path: &Path, value: &Val<'_>, lit: &Lit) -> Option<std::cmp::Ordering> {
     match (value, lit) {
         (Val::Level(level), Lit::Str(name)) => severity_rank(name).map(|want| level.cmp(&want)),
@@ -804,8 +818,8 @@ fn cmp_value(path: &Path, value: &Val<'_>, lit: &Lit) -> Option<std::cmp::Orderi
             }
         }
         (Val::Int(a), Lit::Int(b)) => Some(a.cmp(b)),
-        (Val::Int(a), Lit::Num(b)) => (*a as f64).partial_cmp(b),
-        (Val::Num(a), Lit::Int(b)) => a.partial_cmp(&(*b as f64)),
+        (Val::Int(a), Lit::Num(b)) => cmp_int_num(*a, *b),
+        (Val::Num(a), Lit::Int(b)) => cmp_int_num(*b, *a).map(std::cmp::Ordering::reverse),
         (Val::Num(have), Lit::Num(want)) => have.partial_cmp(want),
         (Val::Bool(have), Lit::Bool(want)) => Some(have.cmp(want)),
         (Val::Null, Lit::Null) => Some(std::cmp::Ordering::Equal),
@@ -904,6 +918,45 @@ mod tests {
         assert!(!m("fields.missing = 1"));
         assert!(!m("fields.missing != 1"));
         assert!(m("(service = x or service = api) and level = error"));
+    }
+
+    #[test]
+    fn integers_and_doubles_are_compared_exactly() {
+        use std::cmp::Ordering::{Equal, Greater, Less};
+        let big = 9_007_199_254_740_993_i128; // 2^53 + 1
+        for (int, num, want) in [
+            (big, 9_007_199_254_740_992.0, Greater),
+            (-big, -9_007_199_254_740_992.0, Less),
+            (u64::MAX.into(), 18_446_744_073_709_551_616.0, Less),
+            (i64::MIN.into(), -9_223_372_036_854_775_808.0, Equal),
+            (i128::MAX, 2f64.powi(127), Less),
+            (i128::MIN, -(2f64.powi(127)), Equal),
+            (i128::MIN, f64::MIN, Greater),
+            (5, 5.5, Less),
+            (-5, -5.5, Greater),
+            (0, -0.0, Equal),
+            (0, f64::INFINITY, Less),
+            (0, f64::NEG_INFINITY, Greater),
+        ] {
+            assert_eq!(cmp_int_num(int, num), Some(want), "{int} {num}");
+        }
+        assert_eq!(cmp_int_num(0, f64::NAN), None);
+        let mut row = rec();
+        for (value, expr) in [
+            (
+                serde_json::json!(9_007_199_254_740_993_u64),
+                "fields.n > 9007199254740992.0",
+            ),
+            (
+                serde_json::json!(9_007_199_254_740_992.0),
+                "fields.n < 9007199254740993",
+            ),
+        ] {
+            row.fields.insert("n".into(), value);
+            assert!(Filter::parse(expr).unwrap().matches(&row), "{expr}");
+            let equal = expr.replace(['<', '>'], "=");
+            assert!(!Filter::parse(&equal).unwrap().matches(&row), "{equal}");
+        }
     }
 
     #[test]

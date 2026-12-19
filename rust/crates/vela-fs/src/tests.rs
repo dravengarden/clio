@@ -4185,7 +4185,7 @@ fn attribute_equality_matches_full_scan_with_and_without_value_filters() {
         field_equals: BTreeMap::from([("user.id".into(), "u-none".into())]),
         ..QuerySpec::default()
     };
-    assert!(!blocks.select(&absent, None).contains(&true));
+    assert!(!blocks.select(&absent, None, &mut false).contains(&true));
     let columns = crate::blocks::Blocks::open(dir, 4, None).unwrap();
     assert!(columns.blocks.unwrap().parts.len() > 2);
 }
@@ -4738,4 +4738,172 @@ fn a_raw_file_older_than_a_conflicting_copy_is_not_continued() {
     assert_eq!(fs::read_to_string(dir.join(active_name(1))).unwrap(), raw);
     let newest = layout::list(dir).unwrap().actives.pop().unwrap();
     assert_eq!(newest, dir.join(active_name(3)));
+}
+
+/// After a power loss, the larger length can be there without its data. The
+/// other slot still has the length that was synced.
+#[test]
+fn a_lost_tail_does_not_hide_what_was_synced_before() {
+    let tmp = TempDir::new("lost-tail");
+    let dir = &tmp.0;
+    let mut store = LogFsStore::open(dir, None).unwrap();
+    store.write_legacy_row(&rec(1, T0)).unwrap();
+    store.flush().unwrap();
+    store.core.sync_active().unwrap();
+    let synced = fs::metadata(dir.join(active_name(1))).unwrap().len();
+    store.write_legacy_row(&rec(2, T0)).unwrap();
+    store.flush().unwrap();
+    drop(store);
+    let len_path = layout::committed_len_path(&dir.join(active_name(1)));
+    let slots = fs::read(&len_path).unwrap();
+    assert_ne!(
+        slots[..layout::LEN_SLOT_BYTES],
+        slots[layout::LEN_SLOT_BYTES..]
+    );
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .open(dir.join(active_name(1)))
+        .unwrap();
+    file.set_len(synced).unwrap();
+    assert_eq!(records_and_matches(dir), (1, 1, true));
+    let mut store = LogFsStore::open(dir, None).unwrap();
+    store.write_legacy_row(&rec(3, T0)).unwrap();
+    store.flush().unwrap();
+    assert_eq!(records_and_matches(dir), (2, 2, true));
+    // Sealing it would hide that something was lost.
+    assert!(store::compress(dir, 1, 3).is_err());
+    assert_eq!(records_and_matches(dir), (2, 2, true));
+}
+
+/// Recovery keeps both copies of a generation that differ, and so does sealing.
+#[test]
+fn sealing_never_replaces_a_segment_that_has_more() {
+    for with_index in [false, true] {
+        let tmp = TempDir::new("seal-over-conflict");
+        let dir = &tmp.0;
+        let (raw, _) = sealed_and_raw(dir);
+        let mut ends = raw.iter().enumerate().filter(|(_, b)| **b == b'\n');
+        let end = ends.nth(999).unwrap().0 + 1;
+        fs::write(dir.join(active_name(1)), &raw[..end]).unwrap();
+        if !with_index {
+            fs::remove_file(dir.join(idx_name(1))).unwrap();
+        }
+        let segment = fs::read(dir.join(layout::col_name(1))).unwrap();
+        let mut store = LogFsStore::open(dir, None).unwrap();
+        store.write_legacy_row(&rec(5000, T0)).unwrap();
+        store.flush().unwrap();
+        assert!(records_and_matches(dir).2);
+        for n in store::pending_raw(dir) {
+            store::compress(dir, n, 3).unwrap();
+        }
+        assert_eq!(fs::read(dir.join(layout::col_name(1))).unwrap(), segment);
+        assert!(dir.join(active_name(1)).exists());
+        assert!(records_and_matches(dir).2);
+    }
+}
+
+/// An import of old records leaves no gap at the time of the import.
+#[test]
+fn the_watermark_of_a_pruned_raw_file_is_that_of_its_records() {
+    let tmp = TempDir::new("raw-watermark");
+    let dir = &tmp.0;
+    drop(LogFsStore::open(dir, None).unwrap());
+    for n in 1..=2 {
+        let lines = rows_lines((0..100).map(|i| rec(i, T0)));
+        fs::write(dir.join(active_name(n)), lines.join("\n") + "\n").unwrap();
+    }
+    let policy = Policy {
+        max_bytes: 1,
+        retain_seconds: 0,
+        ..Policy::default()
+    };
+    let access = crate::fs_security::EvidenceAccess::Private;
+    store::retain_with_delta_with_access(dir, &policy, crate::now_epoch_ms(), access).unwrap();
+    assert!(!dir.join(active_name(1)).exists());
+    let newest = rows_lines((0..100).map(|i| rec(i, T0)));
+    let newest = newest.iter().map(|line| {
+        let row: Row = serde_json::from_str(line).unwrap();
+        row.ts_ms
+    });
+    assert_eq!(crate::pruned_watermark(dir), newest.max());
+}
+
+#[test]
+fn damage_in_a_filter_that_was_used_is_reported() {
+    let tmp = TempDir::new("damaged-filter");
+    let dir = &tmp.0;
+    let lines = rows_lines((0..2000).map(|i| rec(i, T0)));
+    sealed_v8(dir, 1, &lines);
+    let seg = dir.join(layout::col_name(1));
+    let found = |needle: &str| {
+        let spec = QuerySpec {
+            contains: Some(needle.into()),
+            limit: 10_000,
+            max_bytes: 1 << 30,
+            ..QuerySpec::default()
+        };
+        let report = query_dir_report(dir, &spec).unwrap();
+        (report.records.len(), report.unreadable > 0)
+    };
+    let needle = serde_json::from_str::<Row>(&lines[0]).unwrap().msg;
+    let (count, false) = found(&needle) else {
+        panic!("damaged before");
+    };
+    assert!(count > 0);
+    let (at, len) = crate::col::file::place_of_filter(&seg, crate::col::index::Kind::Text);
+    let mut bytes = fs::read(&seg).unwrap();
+    bytes[at + len / 2] ^= 0xff;
+    fs::write(&seg, &bytes).unwrap();
+    assert_eq!(found(&needle), (count, true));
+    // This one needs no filter.
+    let report = query_dir_report(dir, &QuerySpec::default()).unwrap();
+    assert_eq!(report.unreadable, 0);
+}
+
+/// A stream that syncs every batch does not answer for one that it could not
+/// sync, and neither does closing it.
+#[test]
+fn a_batch_that_was_not_synced_is_not_accepted() {
+    use crate::store::SyncStage;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let tmp = TempDir::new("strict-sync");
+    let fail = Arc::new(AtomicBool::new(false));
+    let hook = Arc::clone(&fail);
+    let opts = WriterOptions {
+        sync_interval: Duration::ZERO,
+        sync_hook: Some(Arc::new(move |stage| {
+            if stage == SyncStage::Data && hook.load(Ordering::Relaxed) {
+                return Err(std::io::Error::other("injected"));
+            }
+            Ok(())
+        })),
+        ..WriterOptions::default()
+    };
+    let writer = AsyncLogWriter::open(&tmp.0, Some(small_policy()), &opts).unwrap();
+    let def = Arc::new(Definition::service("strict"));
+    let write = |body: &str| {
+        let batch = [(Arc::clone(&def), sample_log_record(body, T0))];
+        let (outcomes, _, position) = writer.write_batch_sync_with_position(&batch);
+        (outcomes, position.is_some())
+    };
+    assert_eq!(write("a"), (vec![WriteOutcome::Accepted], true));
+    fail.store(true, Ordering::Relaxed);
+    assert_eq!(write("b"), (vec![WriteOutcome::Unsynced], false));
+    assert_eq!(records_and_matches(&tmp.0).0, 2);
+    fail.store(false, Ordering::Relaxed);
+    assert_eq!(write("c"), (vec![WriteOutcome::Accepted], true));
+    assert!(writer.close().is_ok());
+    assert_eq!(write("d"), (vec![WriteOutcome::Closed], false));
+    drop(writer);
+
+    let opts = WriterOptions {
+        sync_interval: Duration::from_mins(1),
+        ..opts
+    };
+    let writer = AsyncLogWriter::open(&tmp.0, Some(small_policy()), &opts).unwrap();
+    let batch = [(Arc::clone(&def), sample_log_record("e", T0))];
+    let _ = writer.write_batch_sync(&batch);
+    fail.store(true, Ordering::Relaxed);
+    assert!(writer.close().is_err());
 }

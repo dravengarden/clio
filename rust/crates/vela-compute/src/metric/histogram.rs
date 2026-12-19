@@ -34,7 +34,7 @@ impl Bins {
             Err(i) => self.0.insert(i, (key, bin)),
         }
     }
-    fn values(&self) -> impl Iterator<Item = &Bin> {
+    fn values(&self) -> impl DoubleEndedIterator<Item = &Bin> + ExactSizeIterator {
         self.0.iter().map(|(_, b)| b)
     }
     /// Whether both have the same keys, so that they can be read side by side.
@@ -280,8 +280,14 @@ impl Histogram {
             exact: 0,
         })
     }
+    /// Whether both have the same buckets. Explicit ones can be left out, which
+    /// the bounds do not tell from a single bucket.
+    fn fits(&self, other: &Self) -> bool {
+        self.layout == other.layout
+            && (matches!(self.layout, Layout::Exponential(..)) || self.len() == other.len())
+    }
     pub(super) fn difference(&mut self, old: &Self, restart: bool) -> Result<bool> {
-        if self.layout != old.layout {
+        if !self.fits(old) {
             return Err(INVALID);
         }
         let fell = |(k, b): &(i64, Bin)| self.bins.get(*k).map_or(0, |v| v.exact) < b.exact;
@@ -298,7 +304,7 @@ impl Histogram {
         Ok(false)
     }
     pub(super) fn add(&mut self, other: &Self, exact: bool) -> Result<()> {
-        if self.layout != other.layout {
+        if !self.fits(other) {
             return Err(INVALID);
         }
         let aligned = self.bins.match_keys(&other.bins);
@@ -369,9 +375,12 @@ impl Histogram {
             return Err("invalid_quantile");
         }
         let mut rank = self.count * args[0];
-        for b in self.bins.values().filter(|b| b.count > 0.) {
-            if rank <= b.count {
-                let f = rank / b.count;
+        // Rounding can leave a little after the last bucket.
+        let rest = self.count * 1e-9;
+        let last = self.bins.values().rposition(|b| b.count > 0.);
+        for (i, b) in self.bins.values().enumerate().filter(|(_, b)| b.count > 0.) {
+            if rank <= b.count || Some(i) == last && rank <= b.count + rest {
+                let f = (rank / b.count).min(1.);
                 return Ok(if !b.high.is_finite() {
                     b.low
                 } else if b.log {

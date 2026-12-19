@@ -378,6 +378,7 @@ fn matching_history(
     mut visit: impl FnMut(&Row, Option<&str>, u64),
 ) -> Vec<String> {
     let mut selected = std::collections::HashMap::new();
+    let mut unreadable = listing.unreadable;
     listing.segments.retain(|(path, m)| {
         if pace.expired() {
             return false;
@@ -385,7 +386,9 @@ fn matching_history(
         let Some(blocks) = &m.blocks else {
             return m.matches_query(spec) || !verified(path, m, pace);
         };
-        let mut keep = blocks.select(spec, Some(pace));
+        let mut damaged = false;
+        let mut keep = blocks.select(spec, Some(pace), &mut damaged);
+        unreadable += usize::from(damaged);
         for (keep, block) in keep.iter_mut().zip(&blocks.parts) {
             *keep = *keep && wanted(block);
         }
@@ -397,7 +400,6 @@ fn matching_history(
     });
     let selected = &selected;
     let wanted = |path: &Path, number: usize| selected.get(path).is_none_or(|keep| keep[number]);
-    let mut unreadable = listing.unreadable;
     let workers = pace
         .limits
         .max_threads
@@ -871,7 +873,10 @@ fn project_into<'a>(
             return !what.filters || m.matches_query(spec) || !verified(path, m, pace);
         };
         let keep = if what.filters {
-            blocks.select(spec, Some(pace))
+            let mut broken = false;
+            let keep = blocks.select(spec, Some(pace), &mut broken);
+            damaged += usize::from(broken);
+            keep
         } else {
             vec![true; blocks.parts.len()]
         };
@@ -1044,7 +1049,7 @@ pub fn visit_committed_matching(
     use layout::StoreName;
     let listing = match spec {
         Some(_) => layout::list_for_query(dir, Some(pace))?,
-        None => layout::list(dir)?,
+        None => layout::list_paced(dir, Some(pace))?,
     };
     let mut bad = listing.unreadable;
     let mut files = listing
@@ -1071,7 +1076,9 @@ pub fn visit_committed_matching(
                 (path, meta) = (sealed, Some(index));
             }
             if let Some(blocks) = meta.as_ref().and_then(|meta| meta.blocks.clone()) {
-                let keep = blocks.select(spec, Some(pace));
+                let mut damaged = false;
+                let keep = blocks.select(spec, Some(pace), &mut damaged);
+                bad += usize::from(damaged);
                 if !keep.contains(&true) {
                     continue;
                 }

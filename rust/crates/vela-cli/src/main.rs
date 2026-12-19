@@ -902,10 +902,11 @@ fn run(cli: Cli) -> Result<()> {
                 let server_report = server.shutdown().await;
                 if !server_report.drained_cleanly {
                     eprintln!(
-                        "vela serve warning: shutdown did not drain cleanly (active_requests={}, active_connections={}, flush_timed_out={})",
+                        "vela serve warning: shutdown did not drain cleanly (active_requests={}, active_connections={}, flush_timed_out={}, flush_failed={})",
                         server_report.remaining_requests,
                         server_report.remaining_connections,
-                        server_report.flush_timed_out
+                        server_report.flush_timed_out,
+                        server_report.flush_failed
                     );
                 }
                 let mut remote_clean = true;
@@ -925,7 +926,7 @@ fn run(cli: Cli) -> Result<()> {
                     }
                 }
                 if !server_report.drained_cleanly || !remote_clean {
-                    anyhow::bail!("vela serve shutdown did not drain cleanly before deadline");
+                    anyhow::bail!("vela serve shutdown did not drain cleanly");
                 }
                 Ok::<(), anyhow::Error>(())
             });

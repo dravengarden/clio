@@ -751,7 +751,7 @@ impl Dataset {
             slot = Some(load.slots.add(l, columns));
         }
         if slot.is_none() {
-            let mut keep = false;
+            let mut selectors = vec![];
             for (i, n) in c
                 .plan
                 .nodes
@@ -788,11 +788,10 @@ impl Dataset {
                         self.exhausted = true;
                         return Ok(false);
                     }
-                    self.index.entry(i).or_default().push(Arc::clone(&l));
-                    keep = true;
+                    selectors.push(i);
                 }
             }
-            if !keep {
+            if selectors.is_empty() {
                 return Ok(true);
             }
             if (self.series.len() + self.columns.len() + load.slots.all.len()) as u64
@@ -800,6 +799,10 @@ impl Dataset {
             {
                 self.exhausted = true;
                 return Ok(false);
+            }
+            // Only a series that has a slot can be read by a selector.
+            for i in selectors {
+                self.index.entry(i).or_default().push(Arc::clone(&l));
             }
             slot = Some(load.slots.add(l, SeriesData::Samples(vec![])));
         }
@@ -881,15 +884,13 @@ impl Dataset {
             l.get("__scope__").is_none_or(|s| s != "vela.pull")
                 || l.get("__service__").is_none_or(|s| s != "prometheus")
         });
-        let other = c.plan.nodes[i].matchers.iter().any(|m| {
-            m.op == "="
-                && matches!(m.key.as_str(), "__service__" | "__scope__")
-                && m.value
-                    != if m.key == "__service__" {
-                        "prometheus"
-                    } else {
-                        "vela.pull"
-                    }
+        let other = c.plan.nodes[i].matchers.iter().enumerate().any(|(j, m)| {
+            let pulled = match m.key.as_str() {
+                "__service__" => "prometheus",
+                "__scope__" => "vela.pull",
+                _ => return false,
+            };
+            !c.accepts((i, j), pulled)
         });
         let pull = !other && (!push || labels().any(|l| l.contains_key("target_id")));
         Origin { push, pull }
@@ -911,11 +912,7 @@ impl Dataset {
                 .iter()
                 .enumerate()
                 .filter(|(_, m)| m.key == "target_id")
-                .all(|(j, m)| match m.op.as_str() {
-                    "=" => m.value == id,
-                    "!=" => m.value != id,
-                    _ => c.patterns[&(i, j)].is_match(id) == (m.op == "=~"),
-                })
+                .all(|(j, _)| c.accepts((i, j), id))
         };
         let mut known = false;
         let Origin { push, pull } = origin;

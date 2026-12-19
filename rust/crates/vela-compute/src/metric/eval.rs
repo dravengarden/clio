@@ -36,6 +36,12 @@ pub struct Point {
     start_ns: u64,
     #[serde(skip)]
     distribution_reset: bool,
+    /// When the sample was taken, which a subquery or a rollup gives another time.
+    #[serde(skip)]
+    seen_ns: u64,
+    /// How many times its series had ended before.
+    #[serde(skip)]
+    ended: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub integer: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -49,6 +55,8 @@ impl Point {
             value,
             start_ns: 0,
             distribution_reset: false,
+            seen_ns: at_ns,
+            ended: 0,
             integer: None,
             histogram: None,
         }
@@ -523,7 +531,14 @@ impl<'a> Eval<'a> {
                         let mut p = r.point().into_owned();
                         p.at_ns = at;
                         match found.get_or_set(&r.labels, all.len()) {
-                            Ok(k) => all[k].1.push(p),
+                            Ok(k) => {
+                                let points = &mut all[k].1;
+                                // One that ended in between starts again too.
+                                if pre && points.last().is_some_and(|old| old.ended != p.ended) {
+                                    points.clear();
+                                }
+                                points.push(p);
+                            }
                             Err(_) => all.push((r.labels, vec![p])),
                         }
                         count += 1;
@@ -766,6 +781,11 @@ impl<'a> Eval<'a> {
                 "round" => {
                     let d = p.first().copied().unwrap_or(1.);
                     (x / d + 0.5).floor() * d
+                }
+                "clamp" | "clamp_min" | "clamp_max"
+                    if x.is_nan() || p.iter().any(|p| p.is_nan()) =>
+                {
+                    f64::NAN
                 }
                 "clamp" => x.max(p[0]).min(p[1]),
                 "clamp_min" => x.max(p[0]),

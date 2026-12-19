@@ -147,6 +147,9 @@ struct SyncState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WriteOutcome {
     Accepted,
+    /// Appended, so readers see it, but the sync that its stream needs before
+    /// the answer failed. Sending it again would store it twice.
+    Unsynced,
     TooLarge,
     Invalid,
     QueueFull,
@@ -155,7 +158,15 @@ pub enum WriteOutcome {
 }
 
 type ForceRotateAck = Result<Option<(u64, i32, Vec<u64>)>, FsError>;
-type SyncBatchAck = (usize, u64, Option<LogPosition>);
+
+/// What became of a batch: the records committed, the bytes written, the
+/// receipt, and whether a stream that syncs every batch did so.
+struct SyncBatchAck {
+    committed: usize,
+    written: u64,
+    position: Option<LogPosition>,
+    synced: bool,
+}
 type SyncNowAck = Result<Option<LogPosition>, FsError>;
 
 enum Msg {
@@ -715,6 +726,10 @@ impl AsyncLogWriter {
         if self.handle.stats.closed.load(Ordering::Acquire) {
             return Ok(self.synced_through());
         }
+        self.sync_writer()
+    }
+
+    fn sync_writer(&self) -> Result<Option<LogPosition>, FsError> {
         let (ack_tx, ack_rx) = mpsc::sync_channel(1);
         if self.handle.tx.send(Msg::SyncNow(ack_tx)).is_err() {
             return Err(FsError::Io(std::io::Error::other(
@@ -725,6 +740,16 @@ impl AsyncLogWriter {
         ack_rx
             .recv()
             .map_err(|_| FsError::Io(std::io::Error::other("writer thread exited during sync")))?
+    }
+
+    /// Take no more records, and sync those taken before.
+    ///
+    /// # Errors
+    ///
+    /// When records that were taken may not be durable.
+    pub fn close(&self) -> Result<(), FsError> {
+        self.handle.stats.closed.store(true, Ordering::Release);
+        self.sync_writer().map(|_| ())
     }
 
     /// Seal the active generation if it has been idle for `seal_idle_seconds` (>= 64 KiB,
@@ -891,20 +916,25 @@ impl AsyncLogWriter {
                     .enqueued
                     .fetch_add(pending_indices.len() as u64, Ordering::Relaxed);
                 self.wake_writer();
-                if let Ok((committed, written_bytes, pos)) = ack_rx.recv() {
-                    let committed = committed.min(pending_indices.len());
+                if let Ok(ack) = ack_rx.recv() {
+                    let committed = ack.committed.min(pending_indices.len());
                     for &idx in &pending_indices[..committed] {
-                        outcomes[idx] = WriteOutcome::Accepted;
+                        outcomes[idx] = if ack.synced {
+                            WriteOutcome::Accepted
+                        } else {
+                            WriteOutcome::Unsynced
+                        };
                     }
                     for &idx in &pending_indices[committed..] {
                         outcomes[idx] = WriteOutcome::WriteError;
                     }
-                    let receipt = if all_admitted && committed == pending_indices.len() {
-                        pos
-                    } else {
-                        None
-                    };
-                    (outcomes, written_bytes, receipt)
+                    let receipt =
+                        if ack.synced && all_admitted && committed == pending_indices.len() {
+                            ack.position
+                        } else {
+                            None
+                        };
+                    (outcomes, ack.written, receipt)
                 } else {
                     for idx in pending_indices {
                         outcomes[idx] = WriteOutcome::Closed;
@@ -1397,7 +1427,7 @@ fn writer_loop(
                     let now_ms = now_epoch_ms();
                     let prev_epoch = core.epoch().to_owned();
                     let total_batch = batch.len();
-                    let (committed, written_bytes, pos, res) =
+                    let (committed, written, position, res) =
                         core.append_records_counted_with_pos(&batch, now_ms);
                     if core.is_halted() {
                         stats.halted.store(true, Ordering::Release);
@@ -1434,10 +1464,15 @@ fn writer_loop(
                         }
                     }
                     arm_sync_deadline(&core, &mut sync_deadline);
-                    if per_batch_sync && core.has_unsynced_data() {
-                        let _ = run_grouped_sync(&mut core, &mut sync_deadline);
-                    }
-                    let _ = ack.send((committed, written_bytes, pos));
+                    let synced = !per_batch_sync
+                        || !core.has_unsynced_data()
+                        || run_grouped_sync(&mut core, &mut sync_deadline).is_ok();
+                    let _ = ack.send(SyncBatchAck {
+                        committed,
+                        written,
+                        position,
+                        synced,
+                    });
                     if !per_batch_sync && sync_deadline.is_some_and(|dl| Instant::now() >= dl) {
                         let _ = run_grouped_sync(&mut core, &mut sync_deadline);
                     }
@@ -1549,7 +1584,7 @@ fn writer_loop(
                                 }
                                 let now_ms = now_epoch_ms();
                                 let total_batch = batch.len();
-                                let (committed, written_bytes, pos, res) =
+                                let (committed, written, position, res) =
                                     core.append_records_counted_with_pos(&batch, now_ms);
                                 if res.is_err() {
                                     publish_sync_state(sync_state, &core, SyncErrorUpdate::Keep);
@@ -1563,7 +1598,15 @@ fn writer_loop(
                                 stats.queued_bytes.fetch_sub(batch_bytes, Ordering::AcqRel);
                                 drop(batch);
                                 arm_sync_deadline(&core, &mut sync_deadline);
-                                let _ = ack.send((committed, written_bytes, pos));
+                                let synced = !per_batch_sync
+                                    || !core.has_unsynced_data()
+                                    || run_grouped_sync(&mut core, &mut sync_deadline).is_ok();
+                                let _ = ack.send(SyncBatchAck {
+                                    committed,
+                                    written,
+                                    position,
+                                    synced,
+                                });
                             }
                             Msg::Flush(ack) => {
                                 flush(

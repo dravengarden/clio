@@ -198,10 +198,20 @@ pub(crate) fn list_for_query(
     pace: Option<&vela_compute::Pacer>,
 ) -> Result<Listing, FsError> {
     let blocks = |n| crate::blocks::Blocks::open(dir, n, pace);
+    list_stable(dir, pace, || list_with(dir, pace, blocks, None))
+}
+
+/// What `list` finds, once no generation changed its form or went away
+/// meanwhile. Otherwise the listing counts something as unreadable.
+fn list_stable(
+    dir: &Path,
+    pace: Option<&vela_compute::Pacer>,
+    mut list: impl FnMut() -> Result<Listing, FsError>,
+) -> Result<Listing, FsError> {
     let mut retries = LIST_RETRIES;
     loop {
         let before = store_names(dir)?;
-        let mut listing = list_with(dir, pace, blocks, None)?;
+        let mut listing = list()?;
         // A generation that is sealed or removed meanwhile can have been seen
         // in neither form, or in one that is gone.
         let is_stable = before.is_subset(&store_names(dir)?);
@@ -239,13 +249,15 @@ pub(crate) fn list_paced(
     dir: &Path,
     pace: Option<&vela_compute::Pacer>,
 ) -> Result<Listing, FsError> {
-    list_with(dir, pace, |_| None, None)
+    list_stable(dir, pace, || list_with(dir, pace, |_| None, None))
 }
 /// [`list`] that charges reading sealed copies in full to `budget`. A
 /// generation with both copies that does not fit is not listed, and counted
 /// as unreadable.
 pub(crate) fn list_within(dir: &Path, budget: &mut usize) -> Result<Listing, FsError> {
-    list_with(dir, None, |_| None, Some(budget))
+    list_stable(dir, None, || {
+        list_with(dir, None, |_| None, Some(&mut *budget))
+    })
 }
 /// What the index file of a generation says.
 pub(crate) fn read_index(
@@ -346,10 +358,19 @@ fn list_with(
             listing.unreadable += 1;
         }
     }
-    // Sole indexless `seg-<n>.jsonl.zst` (no `idx-<n>` and no `active-<n>`) must report
-    // incomplete coverage (`unreadable += 1`, R17#3).
+    // A segment without an index is incomplete, unless the raw copy has all of it:
+    // then its seal is not finished (R17#3).
     for &n in &segment_nums {
-        if !indexes_set.contains(&n) && !actives_set.contains(&n) {
+        if indexes_set.contains(&n) {
+            continue;
+        }
+        let path = payload(dir, n);
+        let covered = actives_set.contains(&n)
+            && committed_bytes(&dir.join(active_name(n))).is_some_and(|raw| {
+                // It may have got its index, or have been removed, since.
+                crate::col::file::raw_len_of(&path).is_none_or(|sealed| sealed <= raw)
+            });
+        if !covered {
             listing.unreadable += 1;
         }
     }
@@ -474,7 +495,7 @@ fn file_name(path: &Path) -> String {
 /// Bytes of a raw file that can be read.
 fn committed_bytes(active: &Path) -> Option<u64> {
     match open_active_bounded(active).ok()? {
-        (_, Some(len)) => Some(len),
+        (reader, Some(_)) => Some(reader.limit()),
         (_, None) => fs::symlink_metadata(active).ok().map(|meta| meta.len()),
     }
 }
@@ -635,6 +656,16 @@ pub(crate) fn read_committed_len(
     active_path: &Path,
     private_only: bool,
 ) -> io::Result<Option<u64>> {
+    Ok(read_committed_lens(active_path, private_only)?.map(|(last, _)| last))
+}
+
+/// The last committed length, and the one before if the other slot has it. A
+/// slot that was synced is kept until the other one is synced, so after a power
+/// loss the smaller length still holds when the data of the larger one is gone.
+fn read_committed_lens(
+    active_path: &Path,
+    private_only: bool,
+) -> io::Result<Option<(u64, Option<u64>)>> {
     let len_path = committed_len_path(active_path);
     // Bound `.len` read to the exact 82-byte dual-slot format before allocating (R15#23).
     let raw = if private_only {
@@ -652,8 +683,8 @@ pub(crate) fn read_committed_len(
                     .then(|| parse_committed_len_slot(&b[LEN_SLOT_BYTES..LEN_FILE_BYTES]))
                     .flatten();
                 return match (s0, s1) {
-                    (Some(a), Some(c)) => Ok(Some(a.max(c))),
-                    (Some(a), None) | (None, Some(a)) => Ok(Some(a)),
+                    (Some(a), Some(c)) => Ok(Some((a.max(c), Some(a.min(c))))),
+                    (Some(a), None) | (None, Some(a)) => Ok(Some((a, None))),
                     (None, None) => Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "corrupt or truncated c2 .len sidecar",
@@ -666,8 +697,8 @@ pub(crate) fn read_committed_len(
                     .then(|| parse_committed_len_slot_v1(&b[LEGACY_V1_SLOT_BYTES..]))
                     .flatten();
                 return match (s0, s1) {
-                    (Some(a), Some(c)) => Ok(Some(a.max(c))),
-                    (Some(a), None) | (None, Some(a)) => Ok(Some(a)),
+                    (Some(a), Some(c)) => Ok(Some((a.max(c), Some(a.min(c))))),
+                    (Some(a), None) | (None, Some(a)) => Ok(Some((a, None))),
                     (None, None) => Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "corrupt v1 .len sidecar checksums",
@@ -710,7 +741,7 @@ pub(crate) fn read_committed_len(
                         "ambiguous bare zero legacy .len sidecar for nonempty active file",
                     ));
                 }
-                return Ok(Some(n));
+                return Ok(Some((n, None)));
             }
             Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -723,27 +754,44 @@ pub(crate) fn read_committed_len(
 }
 
 /// Open an active file via checked regular-file open and wrap it in a reader bounded
-/// by any persisted `.len` committed boundary, rejecting files shorter than their
-/// checksummed `.len` boundary (R7#3, R9#8).
+/// by any persisted `.len` committed boundary, which is returned too. When the file is
+/// shorter than that, the reader ends at the boundary before it: whoever reads it all
+/// finds less than was committed. Without one, such a file is rejected (R7#3, R9#8).
 pub(crate) fn open_active_bounded(path: &Path) -> io::Result<(io::Take<fs::File>, Option<u64>)> {
     // `.len` is created before `active` and unlinked strictly after `active` + `sync_dir`.
-    let limit = read_committed_len(path, false)?;
+    let limit = read_committed_lens(path, false)?;
     let file = fs_security::open_regular_file_read(path)?;
     let limit = match limit {
         Some(n) => Some(n),
-        None => read_committed_len(path, false)?,
+        None => read_committed_lens(path, false)?,
     };
-    if let Some(expected) = limit {
-        let actual_len = file.metadata()?.len();
-        if actual_len < expected {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "active file shorter than committed .len boundary",
-            ));
-        }
+    let Some((expected, _)) = limit else {
+        return Ok((file.take(u64::MAX), None));
+    };
+    let readable = readable_prefix(limit, file.metadata()?.len())?;
+    Ok((file.take(readable), Some(expected)))
+}
+
+/// The longest committed prefix that a file of `len` bytes has.
+fn readable_prefix(limit: Option<(u64, Option<u64>)>, len: u64) -> io::Result<u64> {
+    match limit {
+        None => Ok(len),
+        Some((last, _)) if last <= len => Ok(last),
+        Some((_, Some(synced))) if synced <= len => Ok(synced),
+        Some(_) => Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "active file shorter than committed .len boundary",
+        )),
     }
-    let max_bytes = limit.unwrap_or(u64::MAX);
-    Ok((file.take(max_bytes), limit))
+}
+
+/// The bytes of an active file that can be read, although more may have been committed.
+pub(crate) fn readable_len(path: &Path) -> io::Result<u64> {
+    let limit = read_committed_lens(path, true)?;
+    readable_prefix(
+        limit,
+        fs_security::open_private_file_read(path)?.metadata()?.len(),
+    )
 }
 
 #[cfg(test)]
@@ -775,5 +823,31 @@ mod tests {
         );
         assert_eq!(legacy_payload_for_meta("../evil.meta.json"), None);
         assert_eq!(legacy_payload_for_meta("seg-1-2-3.meta.json"), None);
+    }
+
+    #[test]
+    fn a_generation_that_changes_its_form_is_listed_again() {
+        let dir = std::env::temp_dir().join(format!("vela-list-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        for (changes, calls) in [(0, 1), (2, 3), (usize::MAX, LIST_RETRIES + 1)] {
+            let mut n = 1;
+            fs::write(dir.join(active_name(n)), b"").unwrap();
+            let mut seen = 0;
+            let listing = list_stable(&dir, None, || {
+                seen += 1;
+                if seen <= changes {
+                    fs::remove_file(dir.join(active_name(n))).unwrap();
+                    n += 1;
+                    fs::write(dir.join(active_name(n)), b"").unwrap();
+                }
+                Ok(Listing::default())
+            })
+            .unwrap();
+            assert_eq!(seen, calls);
+            assert_eq!(listing.unreadable, usize::from(changes == usize::MAX));
+            fs::remove_file(dir.join(active_name(n))).unwrap();
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 }

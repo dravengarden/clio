@@ -576,7 +576,12 @@ impl Blocks {
 
     /// Which blocks can hold a record that matches `spec`. Reading filters is
     /// charged to `pace`.
-    pub(crate) fn select(&self, spec: &QuerySpec, pace: Option<&vela_compute::Pacer>) -> Vec<bool> {
+    pub(crate) fn select(
+        &self,
+        spec: &QuerySpec,
+        pace: Option<&vela_compute::Pacer>,
+        damaged: &mut bool,
+    ) -> Vec<bool> {
         let hints = spec.filter.as_ref().map(vela_core::Filter::index_hints);
         let wanted: Vec<bool> = self
             .services
@@ -605,7 +610,7 @@ impl Blocks {
             .collect();
         if let Some(footer) = &self.columns {
             let wanted = Wanted::new(spec, hints.as_ref());
-            return self.select_columns(footer, &wanted, keep, pace);
+            return self.select_columns(footer, &wanted, keep, pace, damaged);
         }
         let mut selection = Selection {
             blocks: self,
@@ -651,6 +656,7 @@ impl Blocks {
         wanted: &Wanted,
         mut keep: Vec<bool>,
         pace: Option<&vela_compute::Pacer>,
+        damaged: &mut bool,
     ) -> Vec<bool> {
         let number = |path: &str| footer.path(path);
         let paths: Vec<_> = wanted.pairs.iter().map(|pair| number(&pair.0)).collect();
@@ -683,22 +689,26 @@ impl Blocks {
                 if pace.is_some_and(vela_compute::Pacer::expired) {
                     return vec![true; footer.blocks.len()];
                 }
-                *keep = self.filter(&mut reader, parts, kind, pace, |filter| {
+                let found = self.filter(&mut reader, parts, kind, pace, |filter| {
                     sets.iter()
                         .all(|keys| keys.iter().any(|&key| filter.has(key)))
                 });
+                *damaged |= found.is_err();
+                *keep = found.unwrap_or(true);
             }
             if *keep && !wanted.text.is_empty() {
-                *keep = self.filter(&mut reader, parts, index::Kind::Text, pace, |filter| {
+                let found = self.filter(&mut reader, parts, index::Kind::Text, pace, |filter| {
                     wanted.text.iter().all(|&key| filter.has(key))
                 });
+                *damaged |= found.is_err();
+                *keep = found.unwrap_or(true);
             }
         }
         keep
     }
 
-    /// What `test` says of a filter. One that is missing or damaged excludes
-    /// nothing.
+    /// What `test` says of a filter. One that is missing excludes nothing, and
+    /// neither may one that is damaged.
     fn filter(
         &self,
         reader: &mut Option<ColumnReader>,
@@ -706,20 +716,18 @@ impl Blocks {
         kind: index::Kind,
         pace: Option<&vela_compute::Pacer>,
         test: impl Fn(&Fuse<'_>) -> bool,
-    ) -> bool {
-        if reader.is_none() {
-            *reader = self.open_columns().ok();
-        }
-        let Some(Ok(Some(bytes))) = reader
-            .as_mut()
-            .map(|reader| reader.filter(parts, kind as usize))
-        else {
-            return true;
+    ) -> io::Result<bool> {
+        let open = match reader {
+            Some(open) => open,
+            None => reader.insert(self.open_columns()?),
+        };
+        let Some(bytes) = open.filter(parts, kind as usize)? else {
+            return Ok(true);
         };
         if let Some(pace) = pace {
             pace.batch(bytes.len());
         }
-        Fuse::parse(&bytes).is_none_or(|filter| test(&filter))
+        Ok(Fuse::parse(&bytes).is_none_or(|filter| test(&filter)))
     }
 
     /// Whether no id ever changes its definition.

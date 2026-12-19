@@ -92,7 +92,7 @@ fn filter(text: &str) -> QuerySpec {
 /// The number of blocks that `spec` reads.
 fn kept(blocks: &Blocks, spec: &QuerySpec) -> usize {
     blocks
-        .select(spec, None)
+        .select(spec, None, &mut false)
         .iter()
         .filter(|&&keep| keep)
         .count()
@@ -199,7 +199,7 @@ fn a_search_text_can_start_and_end_within_words() {
             ..QuerySpec::default()
         };
         blocks
-            .select(&spec, None)
+            .select(&spec, None, &mut false)
             .iter()
             .filter(|&&keep| keep)
             .count()
@@ -485,7 +485,7 @@ fn keys_over_budget_are_marked_and_never_pruned() {
     let blocks = open(&dir).unwrap();
     let full = |b: &Block| b.records > 1024;
     assert!(blocks.parts.iter().filter(|b| full(b)).count() > 1);
-    let keep = blocks.select(&equal("id", "absent"), None);
+    let keep = blocks.select(&equal("id", "absent"), None, &mut false);
     for (keep, block) in keep.iter().zip(&blocks.parts) {
         assert!(*keep || !full(block));
     }
@@ -548,7 +548,7 @@ fn value_filters_are_dropped_before_the_index_is_omitted() {
     let payload = fs::metadata(dir.join(layout::seg_name(5))).unwrap().len();
     assert!(size <= (payload / 4).max(64 * 1024), "{size} {payload}");
     // Keys whose values were left out keep their blocks.
-    let keep = blocks.select(&equal("k3", "absent"), None);
+    let keep = blocks.select(&equal("k3", "absent"), None, &mut false);
     for (keep, block) in keep.iter().zip(&blocks.parts) {
         assert!(*keep || block.records < 1000);
     }
@@ -591,7 +591,7 @@ fn no_damage_to_the_index_changes_an_answer_or_panics() {
                 contains: Some("item1234 ".into()),
                 ..QuerySpec::default()
             };
-            blocks.select(&spec, None);
+            blocks.select(&spec, None, &mut false);
         }
     }
 }
@@ -709,7 +709,7 @@ fn a_block_index_is_used_only_with_a_trusted_segment_index() {
 #[derive(Default)]
 struct Late(std::collections::HashSet<*const Block>);
 impl crate::scan::Visit<()> for Late {
-    fn select(&mut self, blocks: &Blocks, _: &vela_compute::Pacer) -> Vec<usize> {
+    fn select(&mut self, blocks: &Blocks, _: &vela_compute::Pacer, _: &mut bool) -> Vec<usize> {
         (0..blocks.parts.len()).rev().collect()
     }
     fn wants(&mut self, block: &Block) -> bool {
@@ -807,7 +807,7 @@ fn a_selection_reads_each_filter_once_at_its_pace() {
     };
     let pace = vela_compute::Pacer::new(limits.resolve().unwrap(), false);
     let spec = equal("a", "3");
-    blocks.select(&spec, Some(&pace));
+    blocks.select(&spec, Some(&pace), &mut false);
     assert!(pace.throttled_ms() >= 100, "{}", pace.throttled_ms());
 
     // Past its deadline, a selection reads nothing and keeps every block.
@@ -820,7 +820,7 @@ fn a_selection_reads_each_filter_once_at_its_pace() {
     std::thread::sleep(std::time::Duration::from_millis(5));
     assert!(pace.expired());
     let before = SECTIONS_READ.get();
-    let keep = blocks.select(&spec, Some(&pace));
+    let keep = blocks.select(&spec, Some(&pace), &mut false);
     assert_eq!(SECTIONS_READ.get(), before);
     assert!(keep.iter().all(|&keep| keep));
 }

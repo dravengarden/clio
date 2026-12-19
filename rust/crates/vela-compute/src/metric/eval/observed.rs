@@ -110,6 +110,11 @@ impl<'a> Observed<'a> {
         }
     }
     fn point(&self, i: usize) -> Point {
+        let mut p = self.sample(i);
+        p.ended = self.stale.partition_point(|j| *j < i);
+        p
+    }
+    fn sample(&self, i: usize) -> Point {
         match &self.source {
             Source::Samples(s) => Point::raw(&s[i]),
             Source::Numbers(n) => Point::read(n.at_ns[i], n.start_ns.at(i), n.values[i]),
@@ -347,6 +352,14 @@ impl Samples<'_> {
             Self::One(p) => p.buckets(),
             Self::Points(p) => p.iter().map(Point::buckets).sum(),
             Self::Window(all, lo, hi) => all.buckets(*lo, *hi),
+        }
+    }
+    /// Whether the last sample is a histogram, which can be without buckets.
+    pub fn is_histogram(&self) -> bool {
+        match self {
+            Self::One(p) => p.histogram.is_some(),
+            Self::Points(p) => p.last().is_some_and(|p| p.histogram.is_some()),
+            Self::Window(all, _, hi) => all.histograms && all.reading(hi - 1).1.is_none(),
         }
     }
     pub fn last(&self) -> Cow<'_, Point> {
