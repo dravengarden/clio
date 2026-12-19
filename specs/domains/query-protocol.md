@@ -22,10 +22,22 @@ opt-in `encoding` (`objects` default, `rows` columnar opt-in — never
 auto-switched), bounded $O(1)$ per-target cursor pagination reusing
 `ResultV1.next.cursor` (`<= 2 KiB`) for `records` and `trace`, optional bounded
 field projection (`select`, `include_body`, `include_definition`) on `records`,
-and deterministic `query_hash` (SHA-256 over canonical RFC 8785 JCS of the
-normalized request with pagination `cursor` excluded so all pages share one
-stable hash; removing optional `tenant_id`/`capture_snapshot`/`snapshot` fields
-preserves `query_hash` on retained queries).
+optional additive scan prefilters (`signal`, `service`, `min_level`,
+`contains`) on `plan` (omitted from serialization when absent so existing
+`query_hash` values stay unchanged), and deterministic `query_hash` (SHA-256
+over canonical RFC 8785 JCS of the normalized request with pagination `cursor`
+excluded so all pages share one stable hash; removing optional
+`tenant_id`/`capture_snapshot`/`snapshot` fields preserves `query_hash` on
+retained queries).
+
+`OperationV1::Plan` executes through parallel `vela_fs::compute::data_scan`
+honoring explicit signal/service/level/substring filters and `[compute.limits]`
+without artificially truncating aggregate reductions at row-listing `max_rows`.
+When `OperationV1::Metrics` supplies a PromQL `query`, `vela-query` evaluates
+it via `vela-promql` against the local raw metrics store (instant at inclusive
+`to_ms` when `step_ms` is absent; inclusive range grid over `[from_ms, to_ms)`
+when `step_ms` is present), propagating coverage, reasons, and population
+truthfully; omitting `query` retains interval-summary listing.
 
 `ResultV1` emits compact semantic-key-order JSON preserving `false` and `0`
 (with `semantic_hash`, `snapshot`, `snapshot_status`, and `snapshot_reasons`
@@ -68,13 +80,28 @@ window, maximum result bytes, allowed operations, forced redaction, and
 disallowing untrusted arbitrary paths) suitable for SSH `authorized_keys`
 `ForceCommand` sandboxing.
 
+When `[server].query_socket` is configured, `vela serve` serves the same
+versioned line-framed `HELLO_REQUEST` (`{"hello":1}`) + `QueryV1` → `ResultV1`
+protocol over **persistent multi-request connections** (while remaining
+compatible with single-request clients that close EOF after one response).
+Before reading any frame, the server verifies peer credentials via
+`SO_PEERCRED` on Linux (`getpeereid` on macOS): same-UID peers are always
+authorized, peers belonging to `query_socket_group` (primary or supplementary
+GID) are authorized when configured, and unauthorized or unverifiable peers
+are rejected immediately. Query work runs on a dedicated bounded worker pool
+(`query_max_concurrent`, isolated from OTLP ingest) enforcing
+`ReadAdmissionPolicy`, per-line size caps (`MAX_EXEC_REQUEST_BYTES`), and
+clean shutdown draining. Offline lock-free CLI diagnostics remain fully
+supported when `vela serve` is stopped or `query_socket` is unconfigured.
+
 Provide a declarative `targets.toml` resolver supporting `local`, `unix`, and
 `ssh` transports and named target groups, usable via `--target` / `--at`.
 `unix://` targets perform the same versioned hello negotiation as `ssh://`
 (exchanging operations, features, canonical `node_id`, and effective ceilings
-so `plan`, `records`, and `trace` continuations work cleanly); on Linux peer
-identity checks use `SO_PEERCRED`, and on macOS (`darwin-arm64`) `getpeereid`
-(or an explicit unsupported-platform diagnostic where peer credentials are
+so `plan`, `records`, and `trace` continuations work cleanly) and support
+persistent connection reuse across sequential queries; on Linux peer identity
+checks use `SO_PEERCRED`, and on macOS (`darwin-arm64`) `getpeereid` (or an
+explicit unsupported-platform diagnostic where peer credentials are
 unavailable). SSH transport must always pass `BatchMode=yes`, invoke fixed
 `vela exec` argv without ever interpolating user filters, paths, or CEL
 expressions into a remote shell, and enforce bounded fan-out concurrency

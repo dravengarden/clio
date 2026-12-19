@@ -61,6 +61,20 @@ Restrict parent traversal and socket connect to intended identities,
 deny untrusted parent writes and verify ownership and modes before
 accepting connections. Fail closed without falling back to TCP.
 
+Optional `[server].query_socket` binds a separate local Unix stream socket for
+read-only `QueryV1` execution (distinct from OTLP ingest `unix_socket`, and
+never replacing the requirement for an ingest listener). Default to private
+`0600` (same-UID peers only); optional `[server].query_socket_group` delegates
+`0660` read access to a named local group using the same safe-parent,
+no-follow staging, and ACL-preserving validation as `unix_socket`, failing
+closed without TCP fallback. Optional `[server].query_policy` loads a
+read-only `ExecPolicy` TOML validated at preflight (defaulting to a local
+single-owner policy bound to `storage.data_dir` and `machine`); optional
+`[server].query_max_concurrent` (default 4, range 1..=64) bounds concurrent
+in-process query executions independently of OTLP ingest. Preflight rejects
+`query_socket` colliding with `unix_socket`, `query_socket_group` set without
+`query_socket`, and invalid `query_policy` or concurrency bounds.
+
 - Verified-by: manual:Check pull can connect while a reader-only identity and unrelated peers cannot.
 - Verified-by: `test:rust/crates/vela-server/src/config.rs::unix_socket_only_disables_default_tcp_listener`
 - Verified-by: `test:rust/crates/vela-server/src/config.rs::non_loopback_http_listen_requires_explicit_opt_in`
