@@ -546,6 +546,7 @@ pub(super) struct ScanBudget<'a> {
     pub live: u64,
     pub mem_limit: Option<usize>,
     pub mem_used: usize,
+    pub temp_used: usize,
     pub exhausted: bool,
 }
 
@@ -561,6 +562,7 @@ impl<'a> ScanBudget<'a> {
             live: 0,
             mem_limit,
             mem_used: 0,
+            temp_used: 0,
             exhausted: false,
         }
     }
@@ -573,23 +575,32 @@ impl<'a> ScanBudget<'a> {
         true
     }
 
-    /// Verify a transient allocation (`payload`, column decode vectors) fits inside `mem_limit`
-    /// BEFORE allocating it.
-    fn check_temp(&mut self, bytes: usize) -> bool {
+    /// Reserve simultaneous transient allocation (`payload`, column decode vectors)
+    /// against `mem_limit` BEFORE allocating it; release with [`Self::release_temp`].
+    fn reserve_temp(&mut self, bytes: usize) -> bool {
+        let next_temp = self.temp_used.saturating_add(bytes);
         if self
             .mem_limit
-            .is_some_and(|lim| self.mem_used.saturating_add(bytes) > lim)
+            .is_some_and(|lim| self.mem_used.saturating_add(next_temp) > lim)
         {
             self.exhausted = true;
             return false;
         }
+        self.temp_used = next_temp;
         true
+    }
+
+    fn release_temp(&mut self, bytes: usize) {
+        self.temp_used = self.temp_used.saturating_sub(bytes);
     }
 
     /// Charge persistent scan memory (e.g. `series_table` entries) BEFORE allocating/parsing.
     fn charge_persistent(&mut self, bytes: usize) -> bool {
         let next = self.mem_used.saturating_add(bytes);
-        if self.mem_limit.is_some_and(|lim| next > lim) {
+        if self
+            .mem_limit
+            .is_some_and(|lim| next.saturating_add(self.temp_used) > lim)
+        {
             self.exhausted = true;
             return false;
         }
@@ -602,6 +613,12 @@ impl<'a> ScanBudget<'a> {
         let next = self.live.saturating_add(w);
         if self.live_limit.is_some_and(|lim| next > lim) {
             self.exhausted = true;
+            return false;
+        }
+        let row_bytes = (w as usize)
+            .saturating_mul(vela_compute::metric::SAMPLE_BYTES as usize)
+            .max(size_of::<Record>());
+        if !self.charge_persistent(row_bytes) {
             return false;
         }
         self.live = next;
@@ -728,20 +745,34 @@ pub(super) fn scan(
             out.saw_torn_tail = true;
             break;
         }
-        if let Some(b) = budget.as_deref_mut()
-            && (!b.check_temp(payload_len) || !b.charge_io(FRAME_HEADER_LEN + payload_len))
-        {
-            out.exhausted = true;
-            break;
+        if let Some(b) = budget.as_deref_mut() {
+            if !b.reserve_temp(payload_len) {
+                out.exhausted = true;
+                break;
+            }
+            if !b.charge_io(FRAME_HEADER_LEN + payload_len) {
+                b.release_temp(payload_len);
+                out.exhausted = true;
+                break;
+            }
         }
-        pread_into(
+        let read_res = pread_into(
             file,
             offset + FRAME_HEADER_LEN as u64,
             payload_len,
             &mut payload,
-        )?;
+        );
+        if let Err(e) = read_res {
+            if let Some(b) = budget.as_deref_mut() {
+                b.release_temp(payload_len);
+            }
+            return Err(e);
+        }
         let actual_crc = crc32c_append(crc32c(&frame_hdr[0..5]), &payload);
         if actual_crc != expected_crc {
+            if let Some(b) = budget.as_deref_mut() {
+                b.release_temp(payload_len);
+            }
             out.saw_torn_tail = true;
             break;
         }
@@ -766,6 +797,9 @@ pub(super) fn scan(
             KIND_LOSS_RECORD => decode_losses(&payload, &mut out.losses),
             _ => Err(invalid()),
         };
+        if let Some(b) = budget.as_deref_mut() {
+            b.release_temp(payload_len);
+        }
         if out.exhausted || budget.as_deref().is_some_and(|b| b.exhausted) {
             out.exhausted = true;
             break;
@@ -823,16 +857,25 @@ fn decode_series_def(
             return Err(invalid());
         };
         b = rest;
-        // Budget slot + potential parsed series memory BEFORE allocating/parsing.
+        // Budget slot + potential parsed series memory simultaneously with payload BEFORE parsing.
+        let est_series = block::parsed_bytes(len).saturating_add(size_of::<WalSeriesEntry>());
         if let Some(bd) = budget.as_deref_mut()
-            && !bd.check_temp(block::parsed_bytes(len).saturating_add(size_of::<WalSeriesEntry>()))
+            && !bd.reserve_temp(est_series)
         {
             truncate(table, &mut defs_out);
             return Ok(());
         }
         let selected = match resolve_series(bytes, filter, known) {
-            Ok(selected) => selected,
+            Ok(selected) => {
+                if let Some(bd) = budget.as_deref_mut() {
+                    bd.release_temp(est_series);
+                }
+                selected
+            }
             Err(e) => {
+                if let Some(bd) = budget.as_deref_mut() {
+                    bd.release_temp(est_series);
+                }
                 truncate(table, &mut defs_out);
                 return Err(e);
             }
@@ -965,23 +1008,56 @@ fn decode_sample_batch<S: WalSeriesSlot>(
     let last_seq = seq_base.checked_add(count as u64 - 1).ok_or_else(invalid)?;
 
     // Budget temporary column decode vectors (`sids`, `events`, `starts`, `sample_flags`)
-    // BEFORE allocating them, even if rows will later be filtered out of range.
-    if let Some(bd) = budget.as_deref_mut() {
-        let per_row = size_of::<usize>()
-            + 8
-            + 8
-            + if flags_byte & BATCH_ALL_FLAGS_ZERO != 0 {
-                0
-            } else {
-                4
-            };
-        let temp_bytes = count.saturating_mul(per_row);
-        if !bd.check_temp(temp_bytes) {
-            out.exhausted = true;
-            return Ok(());
-        }
+    // simultaneously with the live `payload` buffer BEFORE allocating them, even if rows
+    // will later be filtered out of range.
+    let per_row = size_of::<usize>()
+        + 8
+        + 8
+        + if flags_byte & BATCH_ALL_FLAGS_ZERO != 0 {
+            0
+        } else {
+            4
+        };
+    let temp_bytes = count.saturating_mul(per_row);
+    if let Some(bd) = budget.as_deref_mut()
+        && !bd.reserve_temp(temp_bytes)
+    {
+        out.exhausted = true;
+        return Ok(());
     }
+    let res = decode_sample_batch_body(
+        b,
+        table,
+        expected_seq,
+        seq_base,
+        last_seq,
+        received_ns,
+        count,
+        flags_byte,
+        range,
+        budget.as_deref_mut(),
+        out,
+    );
+    if let Some(bd) = budget {
+        bd.release_temp(temp_bytes);
+    }
+    res
+}
 
+#[allow(clippy::too_many_arguments)]
+fn decode_sample_batch_body<S: WalSeriesSlot>(
+    mut b: &[u8],
+    table: &mut [S],
+    expected_seq: &mut u64,
+    seq_base: u64,
+    last_seq: u64,
+    received_ns: u64,
+    count: usize,
+    flags_byte: u8,
+    range: Option<(u64, u64)>,
+    mut budget: Option<&mut ScanBudget<'_>>,
+    out: &mut Scanned,
+) -> io::Result<()> {
     // Series IDs.
     let sid_bytes_len = count.checked_mul(4).ok_or_else(invalid)?;
     let (sid_bytes, rest) = b.split_at_checked(sid_bytes_len).ok_or_else(invalid)?;

@@ -4507,16 +4507,182 @@ fn wal2_scan_budget_and_group_stop_on_wal_ceiling() {
     };
     let mut members = (0..5u64).map(|i| ([Ok(make_big(100 + i))], Vec::<Loss>::new()));
     let first = w2.append_group(&mut members, tight_b).unwrap();
-    assert!(
-        first.len() < 5,
-        "group must stop consuming members after hitting WAL ceiling, got {}",
-        first.len()
+    assert_eq!(
+        first.len(),
+        1,
+        "tight-cap group must stop before popping a second member that would hit WAL ceiling"
     );
-    assert_eq!(first[0].accepted, [0]);
-    assert_eq!(first[0].rejected, 0);
-    // Remaining members still in the iterator succeed cleanly on the next call (which seals first).
-    let rest = w2.append_group(&mut members, tight_b).unwrap();
-    assert!(!rest.is_empty());
-    assert_eq!(rest[0].accepted, [0]);
-    assert_eq!(rest[0].rejected, 0);
+    assert!(
+        first.iter().all(|o| o.accepted == [0] && o.rejected == 0),
+        "no member in first group should be rejected"
+    );
+    // Remaining 4 members still in the iterator succeed cleanly across subsequent calls.
+    let mut accepted_total = 1usize;
+    while let Ok(batch) = w2.append_group(&mut members, tight_b) {
+        if batch.is_empty() {
+            break;
+        }
+        for o in batch {
+            assert_eq!(o.accepted, [0]);
+            assert_eq!(o.rejected, 0);
+            accepted_total += 1;
+        }
+    }
+    assert_eq!(accepted_total, 5);
+}
+
+#[test]
+fn strict_wal2_full_frame_truncation_detected_by_sync_proof_in_reader_and_recovery() {
+    let dir = Temp::new();
+    let mut w = dir.writer();
+    w.set_sync_interval(std::time::Duration::ZERO);
+    let o1 = w.append([Ok(point(100))], [], B).unwrap();
+    let o2 = w.append([Ok(point(200))], [], B).unwrap();
+    assert_eq!(o1.position.as_ref().unwrap().sequence, 1);
+    let epoch_before = o2.position.as_ref().unwrap().epoch.clone();
+    assert_eq!(o2.position.as_ref().unwrap().sequence, 2);
+    drop(w);
+
+    let root = dir.0.join(ROOT);
+    assert!(!root.join("WAL2_ACTIVE").exists());
+    assert!(root.join("WAL2_SYNCED").exists());
+
+    // Cleanly truncate the second frame back to the exact end of the first frame
+    // (no CRC error, no torn tail bytes — only WAL2_SYNCED proves sequence 2 existed).
+    let m = dir.manifest();
+    let active = m.active_wal.as_ref().unwrap();
+    let wal_path = root.join(active.name());
+    let orig = fs::read(&wal_path).unwrap();
+    let mut off = wal2::HEADER_LEN;
+    let mut frame_ends = Vec::new();
+    while off + 9 <= orig.len() {
+        let len = u32::from_le_bytes(orig[off..off + 4].try_into().unwrap()) as usize;
+        if len == 0 {
+            break;
+        }
+        off += 9 + len;
+        frame_ends.push(off);
+    }
+    assert!(
+        frame_ends.len() >= 3,
+        "expected SeriesDef + 2 SampleBatch frames"
+    );
+    let after_first_batch = frame_ends[frame_ends.len() - 2];
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&wal_path)
+        .unwrap()
+        .set_len(after_first_batch as u64)
+        .unwrap();
+
+    // Lock-free offline reader MUST detect WAL2_SYNCED mismatch as partial + power_loss_gap.
+    let snap = read_raw(&dir.0, 0, u64::MAX);
+    assert_eq!(snap.coverage, Coverage::Partial);
+    assert!(snap.reasons.iter().any(|r| r == "power_loss_gap"));
+    assert_eq!(snap.records.len(), 1);
+
+    // Reopen recovery MUST detect lost_proof_synced, rotate epoch, and record power_loss_gap.
+    let mut w2 = dir.writer();
+    let m2 = dir.manifest();
+    assert_ne!(
+        m2.epoch, epoch_before,
+        "epoch must rotate when WAL2_SYNCED detects lost frame"
+    );
+    assert!(m2.losses.iter().any(|l| l.cause == "power_loss_gap"));
+    let o3 = w2.append([Ok(point(300))], [], B).unwrap();
+    assert_ne!(o3.position.as_ref().unwrap().epoch, epoch_before);
+}
+
+#[test]
+fn storage_full_fallback_preserves_torn_tail_and_sync_proof_if_publish_fails() {
+    let dir = Temp::new();
+    let mut w = dir.writer();
+    w.set_sync_interval(std::time::Duration::ZERO);
+    w.append([Ok(point(100))], [], B).unwrap();
+    w.append([Ok(point(200))], [], B).unwrap();
+    let root = dir.0.join(ROOT);
+    let m = dir.manifest();
+    let active = m.active_wal.as_ref().unwrap();
+    let wal_path = root.join(active.name());
+    let before_size = fs::metadata(&wal_path).unwrap().len();
+    let used_now = w.bytes().unwrap();
+    drop(w);
+
+    // Corrupt the last byte of the second valid frame (before any preallocated zero tail)
+    // to create a torn tail with no WAL2_ACTIVE marker.
+    let mut raw = fs::read(&wal_path).unwrap();
+    let mut off = wal2::HEADER_LEN;
+    let mut last_frame_end = off;
+    while off + 9 <= raw.len() {
+        let len = u32::from_le_bytes(raw[off..off + 4].try_into().unwrap()) as usize;
+        if len == 0 {
+            break;
+        }
+        off += 9 + len;
+        last_frame_end = off;
+    }
+    assert!(last_frame_end > wal2::HEADER_LEN);
+    raw[last_frame_end - 1] ^= 0xff;
+    fs::write(&wal_path, &raw).unwrap();
+
+    // Force StorageFull during recovery seal (cap too small for a new block, but big enough
+    // for a ~1 KiB manifest update) AND fail manifest publish before CURRENT flips.
+    let tight_cap = used_now + 2048;
+    writer::FAIL.set("manifest");
+    let res = Writer::open_with_budget(
+        &dir.0,
+        EvidenceAccess::Private,
+        Limits::default(),
+        B.now_ns,
+        Some(tight_cap),
+    );
+    writer::FAIL.set("");
+    assert!(res.is_err());
+
+    // Because CURRENT never updated, BOTH the torn tail length AND WAL2_SYNCED must still exist.
+    assert_eq!(fs::metadata(&wal_path).unwrap().len(), before_size);
+    assert!(root.join("WAL2_SYNCED").exists());
+
+    // Clearing the fault lets the next open detect the torn tail cleanly and rotate epoch.
+    let _w2 = Writer::open_with_budget(
+        &dir.0,
+        EvidenceAccess::Private,
+        Limits::default(),
+        B.now_ns,
+        Some(tight_cap),
+    )
+    .unwrap();
+    let m2 = dir.manifest();
+    assert_ne!(m2.epoch, m.epoch);
+    assert!(m2.losses.iter().any(|l| l.cause == "power_loss_gap"));
+    assert!(!root.join("WAL2_SYNCED").exists());
+}
+
+#[test]
+fn scan_budget_enforces_combined_payload_and_column_temp_peak() {
+    let dir = Temp::new();
+    let mut w = dir.writer();
+    let rows: Vec<Sample> = (0..200u64).map(|i| point(100 + i)).collect();
+    append(&mut w, rows);
+    let m = dir.manifest();
+    let active = m.active_wal.as_ref().unwrap();
+    let wal_file = File::open(dir.0.join(ROOT).join(active.name())).unwrap();
+    // Each of payload (~3.2 KiB) and column decode vecs (200 * 24 = 4.8 KiB) fits under 6 KiB
+    // individually, but their simultaneous peak (~8 KiB) exceeds 6 KiB.
+    let mut combined_budget = wal2::ScanBudget::new(None, Some(100_000), Some(6_000));
+    let scanned = wal2::scan(
+        &wal_file,
+        active.file,
+        &m.epoch,
+        active.base_sequence,
+        Some((999_999, 999_999)),
+        None,
+        None,
+        Some(&mut combined_budget),
+    )
+    .unwrap();
+    assert!(
+        scanned.exhausted,
+        "ScanBudget must reject simultaneous payload + column-vector peak exceeding mem_limit"
+    );
 }

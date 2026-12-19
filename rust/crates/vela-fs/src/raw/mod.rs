@@ -779,6 +779,7 @@ fn scan(
         let mut wal2_bounds = Bounds::default();
         let mut wal2_torn_tail = false;
         let mut wal2_last_seq = 0u64;
+        let mut wal2_valid_end = 0u64;
         if let Some(active) = &m.active_wal {
             let wal_path = root.join(active.name());
             let _wal_pin = Pin::new(&wal_path);
@@ -844,6 +845,7 @@ fn scan(
                 wal2_bounds.decoded_bytes = scanned.total_payload_bytes;
                 wal2_bounds.frame_bytes = scanned.valid_end;
                 wal2_last_seq = scanned.last_seq;
+                wal2_valid_end = scanned.valid_end;
                 wal2_rows = scanned.rows;
             } else {
                 // Concurrent seal/reclaim can retire `wal2-<file>`; retry CURRENT.
@@ -863,15 +865,39 @@ fn scan(
         let visible_high = m.high.max(wal2_last_seq);
         // Never infer WAL2 durability from absence of `WAL2_ACTIVE`: require a
         // verified CRC32C `WAL2_SYNCED` proof matching `(m.epoch, active.file)`
-        // written strictly after `fdatasync` succeeded.
+        // written strictly after `fdatasync` succeeded. If a valid proof exceeds
+        // the scanned valid prefix (e.g. a synced frame was cleanly truncated or
+        // zeroed), surface explicit damage instead of returning complete.
+        let active_proof = m
+            .active_wal
+            .as_ref()
+            .filter(|active| active.epoch.is_none())
+            .and_then(|active| {
+                wal2::read_sync_proof(&root, &m.epoch, active.file)
+                    .map(|(ph, po)| (active.base_sequence, ph, po))
+            });
+        let lost_proof_synced = !damaged
+            && active_proof.is_some_and(|(base, ph, po)| {
+                (ph >= base && wal2_last_seq < ph) || wal2_valid_end < po
+            });
+        if lost_proof_synced {
+            wal2_torn_tail = true;
+            damaged = true;
+            view.gap(writer::POWER_LOSS_GAP);
+            if query.is_some() {
+                view.losses.push(Loss {
+                    source: "*".into(),
+                    cause: writer::POWER_LOSS_GAP.into(),
+                    from_ns: m.cutover_ns.min(through_ns),
+                    through_ns,
+                    count: 0,
+                });
+            }
+        }
         let proof_high = if damaged {
             0
         } else {
-            m.active_wal
-                .as_ref()
-                .filter(|active| active.epoch.is_none())
-                .and_then(|active| wal2::read_sync_proof(&root, &m.epoch, active.file))
-                .map_or(0, |(sh, _)| sh)
+            active_proof.map_or(0, |(_, sh, _)| sh)
         };
         let durable = m
             .synced_high

@@ -762,6 +762,8 @@ impl Writer {
             .max()
             .unwrap_or(self.m.cutover_ns)
             .min(through);
+        let mut post_publish_truncate: Option<(PathBuf, u64)> = None;
+        let mut post_publish_remove_proof = false;
         if let Some(active) = self.m.active_wal.clone() {
             // Reclaim unpublished orphan block-* / manifest-* / .tmp files from any
             // interrupted recovery before writing recovery blocks, while `active_wal`
@@ -783,10 +785,16 @@ impl Writer {
             });
             match scanned {
                 Ok(scanned) => {
-                    let lost_synced = self
+                    let proof = wal2::read_sync_proof(&self.root, &header_epoch, active.file);
+                    let lost_manifest_synced = self
                         .m
                         .synced_high
                         .is_some_and(|sh| scanned.last_seq < sh && sh >= active.base_sequence);
+                    let lost_proof_synced = proof.is_some_and(|(ph, po)| {
+                        (ph >= active.base_sequence && scanned.last_seq < ph)
+                            || scanned.valid_end < po
+                    });
+                    let lost_synced = lost_manifest_synced || lost_proof_synced;
                     let unclean = scanned.saw_torn_tail || (reopening && wal2_dirty) || lost_synced;
                     let keep_open = |w: &mut Self,
                                      scanned: wal2::Scanned,
@@ -959,17 +967,16 @@ impl Writer {
                                     through_ns: through,
                                     count: 0,
                                 });
-                                let _ = fs::remove_file(self.root.join(WAL2_SYNCED_PROOF));
+                                // Do NOT remove `WAL2_SYNCED` or truncate the torn tail before
+                                // `CURRENT` durably publishes the rotated epoch and power_loss_gap,
+                                // so a crash prior to publication preserves full recovery evidence.
                                 self.used.set(None);
-                                let truncate_tail = scanned.saw_torn_tail;
-                                keep_open(
-                                    self,
-                                    scanned,
-                                    header_epoch,
-                                    truncate_tail,
-                                    true,
-                                    wal2_dirty,
-                                )?;
+                                post_publish_remove_proof = true;
+                                if scanned.saw_torn_tail {
+                                    post_publish_truncate =
+                                        Some((wal_path.clone(), scanned.valid_end));
+                                }
+                                keep_open(self, scanned, header_epoch, false, false, wal2_dirty)?;
                                 repair = true;
                             }
                             Err(e) => {
@@ -1040,6 +1047,22 @@ impl Writer {
             self.m.generation = self.m.generation.checked_add(1).ok_or_else(invalid)?;
             self.publish(self.disk_cap.unwrap_or(u64::MAX))
                 .map_err(io::Error::other)?;
+            if post_publish_remove_proof {
+                let _ = fs::remove_file(self.root.join(WAL2_SYNCED_PROOF));
+            }
+            if let Some((path, valid_end)) = post_publish_truncate
+                && let Some(w2) = &mut self.wal2
+                && w2.path == path
+            {
+                w2.file.set_len(valid_end)?;
+                w2.file.sync_data()?;
+                w2.file_len = w2.file.metadata()?.len();
+                w2.synced_offset = valid_end;
+                w2.synced_high = w2.written_high;
+            }
+            if post_publish_remove_proof {
+                let _ = secure::sync_dir(&self.root);
+            }
         } else {
             self.reclaim()?;
             if pending {
@@ -1790,11 +1813,13 @@ impl Writer {
             w2.written_high,
             w2.written_offset,
         );
-        w2.synced_offset = new_offset;
-        w2.synced_high = new_high;
-        w2.last_sync = Instant::now();
-        w2.next_sync_deadline = None;
         self.persist_wal2_sync_proof(&hdr_epoch, file_id, new_high, new_offset)?;
+        if let Some(w2) = &mut self.wal2 {
+            w2.synced_offset = new_offset;
+            w2.synced_high = new_high;
+            w2.last_sync = Instant::now();
+            w2.next_sync_deadline = None;
+        }
         self.update_watermark();
         Ok(true)
     }
@@ -1817,11 +1842,13 @@ impl Writer {
             w2.written_high,
             w2.written_offset,
         );
-        w2.synced_offset = new_offset;
-        w2.synced_high = new_high;
-        w2.last_sync = Instant::now();
-        w2.next_sync_deadline = None;
         self.persist_wal2_sync_proof(&hdr_epoch, file_id, new_high, new_offset)?;
+        if let Some(w2) = &mut self.wal2 {
+            w2.synced_offset = new_offset;
+            w2.synced_high = new_high;
+            w2.last_sync = Instant::now();
+            w2.next_sync_deadline = None;
+        }
         self.update_watermark();
         Ok(true)
     }
@@ -2115,9 +2142,10 @@ impl Writer {
                     .saturating_sub(other_resident)
                     .min(24 << 20)
                     / 2;
-                let pending_stop = mem_soft_cap.min(wal_cap);
+                let pending_stop = mem_soft_cap.min(wal_cap / 2);
+                let max_members = if wal_cap < (4 << 20) { 1 } else { MAX_GROUP };
                 let mut first_from_buf = buffered_first.is_some();
-                while outcomes.len() < MAX_GROUP
+                while outcomes.len() < max_members
                     && !hit_pending_limit
                     && (outcomes.is_empty() || pending < pending_stop)
                 {
