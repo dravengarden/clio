@@ -30,11 +30,12 @@ before Phase D (P2 Unix query socket + durable transition log) and Phase E
 (SOTA columnar storage and query engine; see `docs/design/sota-storage-query.md`).
 Because v0.4.0 is an explicit semver-breaking cutover with zero
 backward-compatibility obligation, we simplify first, then build the SOTA
-columnar engine, and finally reintroduce **minimal, single-owner** replacements
-where the agent-tracing and eval workloads genuinely need them (a simple
-per-chunk `sha256` Local Blob Store + append-only prefix ref lists for $O(N)$
-multi-turn agent contexts, and a lightweight append-only Annotations store,
-paired with global-default inheritance + per-stream config overrides).
+columnar engine, and finally reintroduce **minimal, single-owner, OTLP-native**
+replacements where the agent-tracing and eval workloads genuinely need them
+(transparent server-side per-chunk `sha256` Local Blob deduplication +
+append-only prefix ref lists for $O(N)$ multi-turn agent contexts, and an
+append-only Annotations stream, paired with global-default inheritance +
+per-stream config overrides).
 
 ## Options & Trade-offs
 
@@ -42,20 +43,31 @@ paired with global-default inheritance + per-stream config overrides).
 |---|---|---|
 | A. Keep all Stage B0/B1/C subsystems intact during Phase E | No short-term churn | Carries ~10k LOC of multi-tenant listeners, locks, and tests across a complete storage rewrite |
 | B. Delete all agent/eval primitives indiscriminately | Smallest surface | Breaks full-sequence agent tracing (`full` traces, canonical `records`, `OriginId`, `span.started/heartbeat`, `gen_ai.*` scrubbing, `i128` `sum_exact`) |
-| **C. Prune overbuilt multi-tenant/unused surfaces while preserving Stage A core and extracting shared primitives (chosen)** | Drops ~10k+ LOC immediately; keeps the entire lossless agent-tracing & compute foundation intact; unblocks Phase D/E; allows clean ~300–500 LOC single-owner Blob Store & Annotations rebuilds post-Phase E | Breaking v0.4.0 CLI/config/OpenAPI/WASM removals; `chg-n0s034` note on server-side artifacts/HTTP listeners is deferred until Phase D/E and minimal Blob Store |
+| **C. Prune overbuilt multi-tenant/unused surfaces while preserving Stage A core and extracting shared primitives (chosen)** | Drops ~10k+ LOC immediately; keeps the entire lossless agent-tracing & compute foundation intact; unblocks Phase D/E; allows clean ~300–500 LOC single-owner Blob Store & Annotations rebuilds post-Phase E | Breaking v0.4.0 CLI/config/OpenAPI/WASM removals; `chg-n0s034` is amended in lockstep to retire the four local HTTP APIs and `req-b1c001..003` |
 
 ## Decision & Invariants
 
 1. **Preserve the lossless Agent-tracing & Eval foundation (Stage A core) and extract shared primitives before deletion**:
-   - **Extract `<data_dir>/node-id` out of `vela-fs/src/assertions.rs`** into a
-     retained storage module (`vela-fs/src/node_id.rs`). Store owners initialize
-     it independently of assertions, and lock-free readers resolve it stably
-     across restarts, target aliases, and compaction for `OriginId`, canonical
-     `records`, federation partition disjointness, and `ExecHello`.
+   - **Extract `<data_dir>/node-id` (both write and read sides) out of `vela-fs/src/assertions.rs`**:
+     Move persistence and lookup into `vela-fs/src/node_id.rs`. `vela serve`
+     and `vela maintain` proactively initialize `<data_dir>/node-id` on open
+     (no longer gated on assertions), and all read paths (`vela-query`,
+     `vela-exec`, federation) resolve it via `vela_fs::node_id::resolve(data_dir)`
+     without tenant subdirectories, preserving stable `OriginId` and partition
+     disjointness across restarts, target aliases, and compaction.
    - **Extract `tag_integers` out of `vela-core/src/assertion.rs`** into
      retained `vela-core/src/protocol.rs` before deleting `assertion.rs`, and
      split standalone `OperationV1::Plan` execution tests out of Compare test
      helpers.
+   - **Inline `vela-query/src/snapshots.rs` entry points cleanly**:
+     Replace `snapshots::scan` with direct calls to
+     `vela_fs::compute::visit_committed` (its existing `snapshot.is_none()`
+     fast path), and inline `execute`/`execute_local_query`/`federate`
+     dispatch without `SnapshotFrontierV1`. Remove optional
+     `skip_serializing_if` fields `QueryV1.{tenant_id, capture_snapshot,
+     snapshot}` and `ResultV1.{semantic_hash, snapshot, snapshot_status,
+     snapshot_reasons}` — **invariant**: `query_hash` on retained queries is
+     unchanged because those fields were already omitted when absent.
    - **Retain a single-owner read-admission gate** (`ReadAdmissionPolicy` /
      `ExecPolicy` ceiling) replacing multi-tenant `StaticQuotaPolicy`: strip
      `tenant_id` identities while preserving common pre-execution and
@@ -67,16 +79,28 @@ paired with global-default inheritance + per-stream config overrides).
      `aggregate`, `metrics`, `trace`, `errors.*`, `slow.*`, `perf.compare`,
      `episodes`, and `plan`, clearly distinguishing scheduled-job freshness
      queries from MCP `vela_job` diagnostic handles.
-   - **Self-contained bounded repeatable continuation cursors**: Because public
-     `SnapshotFrontierV1` is removed, `records` and `trace` cursors carry a
-     bounded (`<= 2 KiB`) self-contained internal continuation fence encoding
-     `query_hash`, keyset position, and per-target committed stream fences
-     (stream membership, committed generation/ordinal, and epoch identity),
-     returning `cursor_expired` on pruned generations or a typed overflow error
-     if the fence exceeds 2 KiB.
+   - **Extend `OperationV1::Plan` to cover full-mode trace dirs as well as log
+     dirs** (`resolve_log_dirs` + `resolve_trace_dirs`, matching `records`),
+     so `Plan` + `i128` `sum_exact` works on `gen_ai.usage.*` spans as well as
+     logs.
+   - **$O(1)$ bounded repeatable continuation cursors**: Because per-stream
+     fences overflow `2 KiB` above ~15 streams, `records` and `trace` cursors
+     carry an **$O(1)$ per-target fence** (`<= 2 KiB`) encoding `query_hash`,
+     keyset position, monotonic `as_of_received_ns` (enforced via
+     `received_unix_nano = max(last, now)` by the store owner), and per-target
+     `(canonical node_id, pruned_through_ms)` watermarks, negotiated via
+     `records_cursor_v1` / `trace_cursor_v1` capabilities (returning typed
+     errors on pruned generations, incompatible peers, changed target
+     membership, or cursor `> 2 KiB`). Phase E upgrades the fence to
+     `(node_id, CURRENT_manifest_gen)`.
    - **Keep `remote.webhook` for BOTH accepted logs and live rule transitions**
      (`RemotePipeline::on_transition` for log, metric, and span rules) until
      Phase D moves transition delivery and fallback webhooks to `vela uplink`.
+   - **Keep read-only `clio_def` classification until Phase E** (~3 lines in
+     `record.rs`/`vela-fs`/`compute/project.rs`) so pre-existing JSONL segments
+     are never silently misread as legacy rows without resource/scope (violating
+     honest results). Remove all other `clio` compat (`X-Clio-*` headers,
+     `clio://` locators, `clio.*` attribute fallbacks, `CLIO_CONFIG`).
    - **Keep Stage A primitives intact**: `signals.traces.mode = "full"`
      (`req-b20010`), running-span lifecycles `span.started`/`span.heartbeat`/
      `span.ended` (`req-a1s001`), credential-scoped `gen_ai.*`/`*.token_count.*`-
@@ -97,10 +121,10 @@ paired with global-default inheritance + per-stream config overrides).
      (`req-b1c001..003`).
    - Remove public `SnapshotFrontierV1`, `vela snapshot`, `pins.json`,
      `pins.lock`, `[pins_api]`, and `vela pin` (`req-c0s001`, `req-c0p001`).
-     Data preservation for eval/agent workloads moves to **global-default
-     inheritance with per-stream configuration overrides** (e.g. `eval-*` /
-     `agent-*` streams overriding `max_age`, `max_bytes`, `sync_interval`,
-     `traces.mode`) plus lightweight run/session export bundles (Phase D/E).
+     Long-term data preservation moves to **global-default inheritance with
+     per-stream configuration overrides** (`[[streams]]`) plus run/session
+     export bundles in Phase D/E (explicitly accepting no pin mechanism during
+     the brief Phase C → Phase D/E window since no production host uses pins).
    - Remove `[query_api]`, bearer-token multi-tenancy (`tenant_id` /
      `security_domain`), and HTTP `POST /v1/mcp` (`req-p2s002`). Local agents
      use `vela mcp --stdio` and the zero-SPOF CLI; Phase D adds a single
@@ -111,12 +135,13 @@ paired with global-default inheritance + per-stream config overrides).
      `log_fs`, `ndjson_file`, `journald`).
    - Remove `remote.otlp` and `remote.command` sinks (`req-b20019` removed;
      `req-b20015..017`, `req-b20020`, `req-b20029` narrowed to `remote.webhook`).
-   - Remove legacy `clio` fallbacks (`clio_def`, `clio.*` attributes/keys,
-     `X-Clio-*` headers, `clio://` locators, `CLIO_CONFIG`), `vela ingest`, and
-     heavy `examples/profiles/{agent-dev,frontier-eval}` (fold `infra-ops`
-     defaults into `examples/vela.toml`). Legacy 0.1 JSONL layout reading inside
-     `vela-fs` is deferred to Phase E's full storage replacement to avoid
-     conflict with Phase A (`chg-crfy8d`).
+   - Remove `vela ingest` (and its references in `AGENTS.md`, `docs/runbook.md`,
+     `docs/design/storage.md`, `docs/otel-mapping.md`), `examples/profiles/
+     {agent-dev,frontier-eval}` (fold `infra-ops` defaults into
+     `examples/vela.toml`), `contracts/sources.json` `victoria_logs`/`command`
+     entries, and `contracts/rule-v1.md` obsolete references. Legacy 0.1 JSONL
+     layout reading inside `vela-fs` is deferred to Phase E's full storage
+     replacement to avoid conflict with Phase A (`chg-crfy8d`).
    - Coordinate OpenAPI (`spec/openapi.yaml`), standalone schemas
      (`contracts/query-v1.json`, `contracts/evidence-ref.json`, deleting
      `assertion-v1.json`, `artifact-v1.json`, `snapshot-frontier-v1.json`),
@@ -124,16 +149,28 @@ paired with global-default inheritance + per-stream config overrides).
      `edge/cloudflare/src/wasm.ts` in lockstep.
    - Remove npm, PyPI, and crates.io publication pipelines, packaging manifests,
      and release-gate checks (`justfile`, `scripts/release-*`, `tests/release/`,
-     `.github/workflows/`); retain the Nix flake and GitHub Release static musl
-     Linux (`x86_64`, `aarch64`) + `darwin-arm64` binary archives with full
-     hygiene and `cargo deny` gates.
+     `.github/workflows/`); add `publish = false` to workspace crates; retain
+     the Nix flake and GitHub Release static musl Linux (`x86_64`, `aarch64`) +
+     `darwin-arm64` binary archives with full hygiene and `cargo deny` gates.
+   - **Rewrite-not-delete test anchors** during implementation: update
+     `fallback_chain_recovers_when_primary_source_is_unavailable` (local
+     source primary instead of `victoria_logs`),
+     `stats_response_with_configured_sink_matches_openapi_schema` (`webhook`
+     sink instead of `otlp_http`), `rejects_invalid_log_policy_and_unsupported_remote_options`
+     and `rejects_unknown_fields_and_missing_remote_allowlist` (reject removed
+     `remote.otlp`/`remote.command` + validate webhook),
+     `source_validation_matches_runtime_and_cli` (reject `victoria_logs`/`command`),
+     `mcp_query_evidence_and_columnar_rows_scrub_and_bound_outputs`, and
+     `local_query_status_errors_slow_and_perf_compare_work_offline` (strip
+     snapshot/compare/tenant), and split retained `records` tests out of
+     `pages.rs` assertions test modules.
 3. **Post-Phase E rebuild path (recorded in `docs/design/sota-storage-query.md`)**:
    - After Phase D's Unix socket and Phase E's SOTA columnar engine land,
-     reintroduce (in separate scoped packages): (a) a single-owner per-chunk
-     `sha256` Local Blob Store + append-only prefix ref lists (~300–500 LOC) for
-     $O(N)$ multi-turn agent prompts/outputs/diffs, and (b) a single-owner
-     append-only Annotations store (~300–500 LOC) for late eval scores and human
-     review labels.
+     reintroduce (in separate scoped packages): (a) transparent OTLP-native
+     server-side per-chunk `sha256` Local Blob deduplication + append-only
+     prefix ref lists (~300–500 LOC) for $O(N)$ multi-turn agent contexts, and
+     (b) OTLP-native append-only Annotations (`vela.annotation.*`, ~300–500 LOC)
+     for late eval scores and human review labels.
 
 ## Migration / Compatibility
 
@@ -143,27 +180,24 @@ paired with global-default inheritance + per-stream config overrides).
   `[[remote.command]]`, `signals.assertions.*`, `storage.max_pin_*`), removed
   CLI subcommands (`assert`, `artifact`, `snapshot`, `pin`, `ingest`), removed
   `QueryV1` operations (`assertions`, `compare`), removed `sources.json` kinds
-  (`victoria_logs`, `command`), or `CLIO_CONFIG` / `X-Clio-*` / `clio_def` /
-  `clio.*` / `clio://` fallbacks. Unknown TOML fields continue to fail
-  `vela config check`.
+  (`victoria_logs`, `command`), or `CLIO_CONFIG` / `X-Clio-*` / `clio.*` /
+  `clio://` fallbacks (only read-only `clio_def` classification remains until
+  Phase E retires JSONL). Unknown TOML fields continue to fail `vela config check`.
 - **Living spec cleanup at close**: `specs/domains/artifacts.md`,
   `specs/domains/snapshots.md`, `specs/domains/meta-observability.md`, and
   `specs/domains/spool-and-service.md` become empty of requirements upon close
   and are removed together with their area registrations in
-  `specs/vasco-spec.ts`, preamble links in `specs/architecture/system.md` and
-  `specs/domains/mcp.md`, and entries in `docs/INDEX.md`;
-  `specs/domains/assertions.md` retains only `req-b0q002` (`OperationV1::Plan`).
+  `specs/vasco-spec.ts`, preamble links in `specs/architecture/system.md`,
+  `specs/domains/mcp.md`, and `specs/domains/assertions.md` (which retains only
+  `req-b0q002` with its stale links to `artifacts.md` and `assertion-v1.json`
+  removed), and entries in `docs/INDEX.md` and `specs/README.md`.
 - **Published registries**: Previously published npm, PyPI, and crates.io
-  versions are deprecated externally rather than yanked; no new versions are
-  published to those registries.
-- **Coordination with open umbrella `chg-n0s034`**: `chg-n0s034` stays open
-  across Phases C–H and overlaps `core`/`edge`/`query`/`system.md` (matching
-  Phase A `cb10276`, `justfile` passes `--allow-warning=OVERLAPPING_CHANGES`).
-  Its earlier note keeping `[query_api]`, `[artifacts_api]`, `[assertions_api]`,
-  `[pins_api]`, and `req-b1c001..003` is superseded here; `chg-n0s034` will be
-  amended in Phase D/P2 when the Unix query socket and `vela uplink` land, and
-  Hub drill-down (`req-h8b006`) will expose the minimal Local Blob Store once
-  rebuilt post-Phase E.
+  versions are deprecated externally rather than yanked; workspace `Cargo.toml`
+  crates set `publish = false`.
+- **Coordinated amendment of `chg-n0s034`**: `chg-n0s034` is amended in this
+  same branch so its text no longer claims to retain `[query_api]`,
+  `[artifacts_api]`, `[assertions_api]`, `[pins_api]`, or `req-b1c001..003`,
+  matching Phase C cleanly (both digests are presented for approval together).
 
 ## Delta
 
@@ -216,7 +250,8 @@ compute engine with zero new query DSL syntax:
   (`<= 48 KiB` serialized so complete requests fit inside the 65,536-byte
   transport ceiling across `vela exec` and stdio MCP), decoded into
   `vela_compute::PlanV1` and compiled/executed via `vela-cel` (`cel-v1`) and
-  `vela-compute` inside `vela-query`.
+  `vela-compute` inside `vela-query` across both local log streams and
+  full-mode trace streams (`resolve_log_dirs` + `resolve_trace_dirs`).
 - Preserve checked `i128` accumulation in `vela-compute` integer `Sum`
   reduction (`reduce.rs`) and retained `vela_core::protocol::tag_integers`
   encoding so `OperationV1::Plan` emits exact decimal-string `sum_exact` and
@@ -229,14 +264,14 @@ compute engine with zero new query DSL syntax:
   authorized policy window; if any plan window extends outside
   `[query.range.from_ms, query.range.to_ms)`, mark affected window outputs
   `coverage: "partial"` with reason `window_exceeds_query_range`.
-- Enforce effective limits via the retained single-owner read-admission policy
+- Enforce effective limits via the retained single-owner `ReadAdmissionPolicy`
   (`caller QueryBudget ∩ ExecPolicy ∩ vela-compute` state/row/CPU ceilings).
   Across multi-target fan-out, return explicit per-target results
   (`merge_mode: "per_target"`).
 
 - Verified-by: `test:rust/crates/vela-mcp/src/lib.rs::mcp_exposes_five_readonly_tools_and_enforces_discovery_size_caps`
 - Verified-by: `test:rust/crates/vela-compute/src/reduce.rs::assertion_plan_sum_preserves_wide_integer`
-- Verified-by: `manual:Standalone OperationV1::Plan tests verify >2^53 tagged integers, wide sums, window coverage degradation, and per-target fan-out after Compare removal.`
+- Verified-by: `manual:Standalone OperationV1::Plan tests verify log and full-trace scanning, >2^53 tagged integers, wide sums, window coverage degradation, and per-target fan-out after Compare removal.`
 - Verified-by: `check:check`
 
 ### REMOVED req-b1c001 @ sha256:7e9ece1a6ddb: Domain-isolated Artifact CAS (WAL + compacted index), deterministic rollup tree manifests, pack storage, and keyed physical redaction
@@ -280,10 +315,11 @@ or symlink-skipped children as partial and keep readable evidence.
 ### MODIFIED req-4k7v2p @ sha256:33bee70ca1b0: Shared source validation
 
 Require version 1, names of 1–128 Unicode characters, supported local kinds
-(`log_fs`, `ndjson_file`, `journald`), and integer priorities of 0–1000. File
-sources require a non-null path. Runtime loading and CLI validation use the
-same validated parser; constructing a chain directly also validates the
-configuration before creating adapters.
+(`log_fs`, `ndjson_file`, `journald`; rejecting retired `victoria_logs` and
+`command` in both `contracts/sources.json` and runtime parsers), and integer
+priorities of 0–1000. File sources require a non-null path. Runtime loading and
+CLI validation use the same validated parser; constructing a chain directly
+also validates the configuration before creating adapters.
 
 - Verified-by: `test:rust/crates/vela-sources/src/lib.rs::source_config_schema_bounds_and_required_fields`
 - Verified-by: `test:rust/crates/vela-cli/tests/validation.rs::source_validation_matches_runtime_and_cli`
@@ -368,12 +404,13 @@ ingest and operational endpoints (`/v1/logs`, `/v1/metrics`, `/v1/traces`,
 `/healthz`, `/stats`, and `webhooks.velaAlert`), removing `/v1/query`,
 `/v1/mcp`, `/v1/capabilities`, `/v1/assertions*`, `/v1/artifacts*`, and
 `/v1/pins*`. Versioned `contracts/query-v1.json` specifies the canonical
-`QueryV1` / `ResultV1` wire contract without `assertions`, `compare`, or
-`SnapshotFrontierV1`; deleted standalone schemas (`assertion-v1.json`,
-`artifact-v1.json`, `snapshot-frontier-v1.json`) are retired. The contract gate
-(`scripts/check-openapi-contract.py`) verifies positive schema parity for
-`QueryV1`, `EvidenceRef`, and `WebhookEvent` independently of removed HTTP
-routes and asserts that removed paths, operations, and fields are absent.
+`QueryV1` / `ResultV1` wire contract without `assertions`, `compare`,
+`tenant_id`, or `SnapshotFrontierV1`; deleted standalone schemas
+(`assertion-v1.json`, `artifact-v1.json`, `snapshot-frontier-v1.json`) are
+retired. The contract gate (`scripts/check-openapi-contract.py`) verifies
+positive schema parity for `QueryV1`, `EvidenceRef`, and `WebhookEvent`
+independently of removed HTTP routes and asserts that removed paths,
+operations, and fields are absent.
 
 - Verified-by: `test:rust/crates/vela-core/src/webhook.rs::evidence_ref_serialization_matches_standalone_contract`
 - Verified-by: `check:check-spec`
@@ -408,7 +445,7 @@ and `0`, explicit `"[redacted]"` for redacted projected fields, no duplicate
 characters and bound untrusted string fields, mark every telemetry response
 with `telemetry_untrusted: true`, construct follow-up handles exclusively from
 typed identifiers, and enforce effective permissions via the retained
-single-owner read-admission policy (`ExecPolicy ∩ budget`).
+single-owner `ReadAdmissionPolicy` (`ExecPolicy ∩ budget`).
 
 - Verified-by: `test:rust/crates/vela-cli/tests/query_exec_mcp.rs::mcp_stdio_read_only_bounded_session`
 - Verified-by: `test:rust/crates/vela-mcp/src/lib.rs::mcp_exposes_five_readonly_tools_and_enforces_discovery_size_caps`
@@ -428,15 +465,17 @@ half-open time range `[from_ms, to_ms)` (explicitly adapting inclusive local
 `QuerySpec` bounds so adjacent windows never double-count), explicit `budget`
 (`deadline_ms`, `max_targets`, `max_rows`, `max_bytes`, `max_groups`), explicit
 opt-in `encoding` (`objects` default, `rows` columnar opt-in — never
-auto-switched), bounded self-contained cursor pagination reusing
+auto-switched), bounded $O(1)$ per-target cursor pagination reusing
 `ResultV1.next.cursor` (`<= 2 KiB`) for `records` and `trace`, optional bounded
 field projection (`select`, `include_body`, `include_definition`) on `records`,
 and deterministic `query_hash` (SHA-256 over canonical RFC 8785 JCS of the
 normalized request with pagination `cursor` excluded so all pages share one
-stable hash).
+stable hash; removing optional `tenant_id`/`capture_snapshot`/`snapshot` fields
+preserves `query_hash` on retained queries).
 
-`ResultV1` emits compact semantic-key-order JSON preserving `false` and `0`,
-and carries five orthogonal honesty dimensions: `coverage`
+`ResultV1` emits compact semantic-key-order JSON preserving `false` and `0`
+(with `semantic_hash`, `snapshot`, `snapshot_status`, and `snapshot_reasons`
+retired), and carries five orthogonal honesty dimensions: `coverage`
 (`complete | unverified | partial | unavailable`), `resolution`
 (`l0 | l1 | l2 | mixed`), `as_of_ms` (freshness watermark), `population`, and
 `truncated`, plus `scope` (`expected`, `answered`, `missing`, and per-target
@@ -468,11 +507,12 @@ budget intersection) without multi-tenant `tenant_id` identities.
 Provide `vela exec` speaking a length-delimited or line-framed versioned
 `QueryV1` → `ResultV1` protocol over stdin/stdout, with `--hello` capability
 negotiation (protocol versions, supported operations, features including
-`plan_v1`/`trace_cursor_v1`/`sum_exact_v1`, limits, canonical store `node_id`)
-and `--policy <file>` read-only enforcement (enforced through the shared
-single-owner `ReadAdmissionPolicy`: maximum window, maximum result bytes,
-allowed operations, forced redaction, and disallowing untrusted arbitrary
-paths) suitable for SSH `authorized_keys` `ForceCommand` sandboxing.
+`plan_v1`/`records_cursor_v1`/`trace_cursor_v1`/`sum_exact_v1`, limits,
+canonical store `node_id`) and `--policy <file>` read-only enforcement
+(enforced through the shared single-owner `ReadAdmissionPolicy`: maximum
+window, maximum result bytes, allowed operations, forced redaction, and
+disallowing untrusted arbitrary paths) suitable for SSH `authorized_keys`
+`ForceCommand` sandboxing.
 
 Provide a declarative `targets.toml` resolver supporting `local`, `unix`, and
 `ssh` transports and named target groups, usable via `--target` / `--at`.
@@ -523,13 +563,14 @@ Provide the `vela-observability-wasm` (`vela_wasm`) crate (`cdylib` targeting
 `wasm32-unknown-unknown` plus native `rlib` for unit tests) depending strictly
 on existing workspace crates (`vela-observability-core`, `serde`, `serde_json`
 — zero external JS/WASM bindgen crates, passing `cargo deny check`). Retire
-`SnapshotFrontierV1` and `BatchEnvelopeV1` exports from both
-`rust/crates/vela-wasm/src/lib.rs` and `edge/cloudflare/src/wasm.ts` in
-lockstep. Expose a hardened linear-memory ABI (`vela_alloc`, `vela_free`, and
-versioned UTF-8 JSON entry points) executing directly on `vela_core`:
+`SnapshotFrontierV1` exports from both `rust/crates/vela-wasm/src/lib.rs` and
+`edge/cloudflare/src/wasm.ts` in lockstep. Expose a hardened linear-memory ABI
+(`vela_alloc`, `vela_free`, and versioned UTF-8 JSON entry points) executing
+directly on `vela_core`:
 - `QueryV1` normalization, validation (rejecting removed operations/fields such
-  as `assertions`, `compare`, `snapshot`, `capture_snapshot`), and canonical
-  RFC 8785 JCS `query_hash` covering projected `records` and `sum_exact`.
+  as `assertions`, `compare`, `tenant_id`, `snapshot`, `capture_snapshot`), and
+  canonical RFC 8785 JCS `query_hash` covering projected `records` and
+  `sum_exact`.
 - Deterministic federation merges (`merge_log_suffix` with ADR-0004
   `discard_max_ts`, algebraic metric/aggregate + `ExpHistogram` merge validating
   `ExpHistogram::is_valid()` prior to any scale arithmetic, Top-K error-group
@@ -627,7 +668,8 @@ before ingest is refused. Space reclamation is never delayed by these limits.
 
 Count requests in flight, queued records, caches and resident indexes toward
 `max_memory_bytes`, and state that it is not a process ceiling. Report every
-limit, its current use and how often it was reached via `/stats` and `vela exec --hello`.
+limit, its current use and how often it was reached via `/stats` and
+`vela exec --hello`.
 
 - Verified-by: `test:rust/crates/vela-server/src/limits.rs::ingest_rate_refuses_whole_requests`
 - Verified-by: `test:rust/crates/vela-server/src/limits.rs::write_rate_refuses_whole_requests`
@@ -693,11 +735,14 @@ Compute execution supports configurable performance ceilings in `vela.toml`
 ### MODIFIED req-3k7n5w @ sha256:9a0f37bdfdb3: Record and definition lines
 
 A stored log record carries required local receive time
-(`received_unix_nano`) and optional source/observed times, severity
-number/text, body, attributes, dropped attribute count, flags, trace/span
-IDs and event name. A `res` reference resolves against a preceding
-file-local `{"vela_def":"res","id":...}` definition containing resource and
-instrumentation scope (including schema URLs when present). Definitions are
+(`received_unix_nano`, kept monotonic by the store owner) and optional
+source/observed times, severity number/text, body, attributes, dropped
+attribute count, flags, trace/span IDs and event name. A `res` reference
+resolves against a preceding file-local `{"vela_def":"res","id":...}`
+definition containing resource and instrumentation scope (including schema URLs
+when present); readers retain read-only classification of legacy
+`{"clio_def":"res",...}` definitions until Phase E retires JSONL storage so
+pre-existing segments never misclassify definitions as records. Definitions are
 re-emitted on rotation; they are not query records.
 
 - Verified-by: `test:rust/crates/vela-fs/src/tests.rs::files_hold_definition_lines_and_records`
@@ -741,19 +786,21 @@ persisting removed secret key names:
 
 ### MODIFIED req-a1r001 @ sha256:7ff000a9987b: Canonical store `node_id`, on-disk epoch markers, immutable origin identity, and projected canonical `records` read path
 
-Persist a canonical store-level `<data_dir>/node-id` in a retained `vela-fs`
-module (initialized independently by the store owner and read lock-free across
-restarts, target aliases, and compaction), persist durable stream-owner epoch
-markers, assign an immutable domain-neutral origin identity on append, and
-expose a bounded canonical `records` read path:
+Persist a canonical store-level `<data_dir>/node-id` in retained
+`vela-fs/src/node_id.rs` (proactively initialized by `vela serve` and
+`vela maintain`, and read lock-free via `vela_fs::node_id::resolve(data_dir)`
+without tenant subdirectories across restarts, target aliases, and compaction),
+persist durable stream-owner epoch markers, assign an immutable domain-neutral
+origin identity on append, and expose a bounded canonical `records` read path:
 - On stream open, reopen, rotation, or rollback in `vela_fs`, persist a
   file-local epoch marker `{"vela_def":"epoch","epoch":"<32-hex>",
-  "start_ordinal":<u64>}` before appending records so every appended record has
-  a stable on-disk `(epoch, generation, ordinal)` that never changes across
-  restarts or generation reopens. Form `OriginId { node_id, stream_id, epoch,
-  generation, ordinal }` at local/federated read boundaries using the canonical
-  `<data_dir>/node-id`. Legacy records without a preceding `"epoch"` marker
-  always omit `origin`. Treat producer `log.record.uid` strictly as a
+  "start_ordinal":<u64>}` (retaining read-only `clio_def` epoch classification
+  until Phase E retires JSONL) before appending records so every appended
+  record has a stable on-disk `(epoch, generation, ordinal)` that never changes
+  across restarts or generation reopens. Form `OriginId { node_id, stream_id,
+  epoch, generation, ordinal }` at local/federated read boundaries using the
+  canonical `<data_dir>/node-id`. Legacy records without a preceding `"epoch"`
+  marker always omit `origin`. Treat producer `log.record.uid` strictly as a
   deduplication hint; identify spans by `(trace_id, span_id)` and surface
   duplicate span-ID collisions explicitly in conflicts rather than silently
   overwriting.
@@ -769,13 +816,14 @@ expose a bounded canonical `records` read path:
   `{"@t":"u64","v":"..."}`), optional bounded `--filter` predicates
   (`req-4c8n6p`, with exact `i128` integer comparisons on `origin.*`,
   `*_unix_nano`, and tagged integer paths, plus `redaction.redacted`),
-  self-contained bounded `ResultV1.next.cursor` pagination (`<= 2 KiB`,
-  encoding cursor-excluded `query_hash`, keyset position, and per-target
-  committed stream fences — stream membership, committed generation/ordinal,
-  and epoch identity — returning `cursor_expired` on pruned generations or a
-  typed overflow error if the continuation fence exceeds 2 KiB so late inserts
-  cannot drift across pages), strict `max_rows` / `max_bytes` ceilings, and
-  `telemetry_untrusted: true`.
+  $O(1)$ per-target bounded `ResultV1.next.cursor` pagination (`<= 2 KiB`,
+  negotiated via `records_cursor_v1`, encoding cursor-excluded `query_hash`,
+  keyset position, monotonic `as_of_received_ns` record predicate, and
+  per-target `(canonical node_id, pruned_through_ms)` watermarks — returning
+  `cursor_expired` on pruned generations, `incompatible_peer` on peers lacking
+  `records_cursor_v1`, or typed errors on target membership change / overflow
+  so late inserts never drift across pages even at 5,000+ streams), strict
+  `max_rows` / `max_bytes` ceilings, and `telemetry_untrusted: true`.
 - Support unambiguous, token-saving projection on `OperationV1::Records`:
   - `select`: optional bounded allowlist of at most **32** projected paths
     (each at most **128 bytes**), supporting exact paths (`origin`,
@@ -854,21 +902,22 @@ serialization.
 ### MODIFIED req-b20032 @ sha256:d6d39a5b7fdb: Release inventory
 
 Distribution uses the Nix flake and GitHub Release binary archives only;
-publication to npm, PyPI, and crates.io is retired. The release matrix
-(`packaging/release-matrix.json`, schema `vela-release-matrix`) enumerates
-three targets: `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, and
-`aarch64-apple-darwin`, producing three GitHub archives
-(`vela-{version}-{triple}.tar.gz`) with SHA-256 sidecars. Migrate `justfile`,
-`scripts/release-matrix`, `scripts/release-version`, `tests/release/matrix.sh`,
-and release rehearsal/smoke scripts to this reduced three-archive inventory.
+publication to npm, PyPI, and crates.io is retired (`publish = false` on
+workspace crates). The release matrix (`packaging/release-matrix.json`, schema
+`vela-release-matrix`) enumerates three targets: `x86_64-unknown-linux-musl`,
+`aarch64-unknown-linux-musl`, and `aarch64-apple-darwin`, producing three
+GitHub archives (`vela-{version}-{triple}.tar.gz`) with SHA-256 sidecars.
+Migrate `justfile`, `scripts/release-matrix`, `scripts/release-version`,
+`tests/release/matrix.sh`, and release rehearsal/smoke scripts to this reduced
+three-archive inventory.
 
 - Verified-by: `check:release-tooling-check`
 
 ### MODIFIED req-b20033 @ sha256:a010248089ee: Lockstep versions
 
 The authoritative version is the Rust workspace package version; every
-workspace crate inherits it. Generate release archive metadata from that
-version. See `scripts/release-version`.
+workspace crate inherits it and sets `publish = false`. Generate release
+archive metadata from that version. See `scripts/release-version`.
 
 - Verified-by: `check:release-tooling-check`
 

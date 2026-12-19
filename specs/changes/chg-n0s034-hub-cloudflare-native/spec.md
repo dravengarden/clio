@@ -169,7 +169,8 @@ D1, Queues, Cron Triggers or R2.
       rows, deadline, concurrency and memory. `vela uplink` is not trusted
       to enforce it.
     - Query execution must not starve OTLP ingest.
-    - Artifacts are fetched only this way.
+    - Once the post-Phase E Local Blob Store is enabled, blobs are fetched only
+      this way.
 13. **Caller auth.**
     - **Humans:** OIDC Authorization Code with PKCE, with the Hub as RP and a
       cookie session protected by SameSite, Origin and CSRF checks.
@@ -257,9 +258,13 @@ WebSocket DO costs about 330k GB-s per host per month.
   - the HTTPS fan-out to leaf targets and static `AUTH` tokens.
 - **Kept:**
   - `vela-wasm` (req-p3e001), which now carries the shared Hub logic;
-  - the local `[query_api]`, `[artifacts_api]`, `[assertions_api]` and
-    `[pins_api]`;
-  - server-side artifacts (req-b1c001..003);
+- **Retired in Phase C (`chg-wxtb20`):**
+  - the local HTTP `[query_api]`, `[artifacts_api]`, `[assertions_api]` and
+    `[pins_api]` listeners (replaced by the P2 `SO_PEERCRED` Unix query socket
+    for `vela uplink` and local `vela mcp --stdio` / CLI);
+  - multi-tenant server-side artifacts (`req-b1c001..003`), to be replaced
+    post-Phase E by a minimal single-owner Local Blob Store reachable through
+    the same drill-down query socket.
 - **ADR.** ADR-0009 is superseded by a new ADR, "Hub is Cloudflare-native;
   no raw off-host export", written in P1.
 - **Phasing** (separate change packages, in order):
@@ -365,8 +370,8 @@ cancellable frames (transitions before control before drill-down chunks).
 `vela serve` exposes a dedicated Unix query socket for `vela uplink` and
 enforces the hard `ExecPolicy` ceiling there (forced redaction, allowed ops and
 streams, window, bytes, rows, deadline, concurrency, memory) so that a
-compromised uplink or Hub cannot widen access or starve OTLP ingest. Artifacts
-are reachable only this way.
+compromised uplink or Hub cannot widen access or starve OTLP ingest. When
+enabled, local blobs are reachable only this way.
 
 - Verified-by: manual:Tests for policy ceiling enforcement on the serve side, oversized result chunking, cancellation, ingest under concurrent drill-down.
 

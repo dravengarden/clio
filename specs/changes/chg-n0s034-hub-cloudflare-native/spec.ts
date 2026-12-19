@@ -21,5 +21,10 @@ export default defineSpecChange({
       at: "2026-12-18T13:31:50.935Z",
       priorDigest: "sha256:758fe6a59dd9cd58c0310109c9674e9cf8a08d4eaf75b3ceb6a80948b4e90665",
     },
+    {
+      reason: "Retire local HTTP query/artifact/assertion/pin APIs and multi-tenant server artifacts in Phase C (chg-wxtb20); defer blobs to post-Phase E minimal Local Blob Store over P2 Unix query socket",
+      at: "2026-12-19T01:14:45.455Z",
+      priorDigest: "sha256:3c2eca397a0024cf77e46bc495aac5dd8f33f054c54efad08786692d10627721",
+    },
   ],
 });

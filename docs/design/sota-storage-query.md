@@ -1,10 +1,10 @@
 ---
-description: Target v0.4+ architecture for SOTA columnar storage, vectorized query execution, per-stream config inheritance, and minimal post-Phase E agent/eval rebuilds.
+description: Target v0.4+ architecture for SOTA columnar storage, vectorized query execution, per-stream config inheritance, and minimal OTLP-native agent/eval rebuilds.
 ---
 
 # SOTA Columnar Storage, Query Execution, and Minimal Agent/Eval Rebuilds
 
-Status: **Draft design** (informs Phases D, E, F, and post-Phase E rebuilds; zero legacy on-disk compatibility required).
+Status: **Draft design** (incorporating Opus High + Astra High R1/R2 design reviews; informs Phases D, E, F, and post-Phase E rebuilds; zero legacy on-disk compatibility required).
 
 ## 1. Performance Bar and Workload Scope
 
@@ -13,7 +13,7 @@ Vela targets three domain-neutral workloads from one single-owner Rust binary:
 2. **Full-sequence AI agent execution tracing** (`traces.mode = "full"`, canonical `records`, running-span lifecycles, exact `i128` token/cost sums, $O(N)$ multi-turn payload deduplication).
 3. **Evaluation analytics** (fast cohort filtering/group-by over immutable traces, late grader/human annotations, long-horizon per-stream retention and export).
 
-On `just bench-sota` (4 cores, 8 GiB memory cap, identical OTLP datasets), the target is **parity with or faster/smaller than the best production baseline**:
+On `just bench-sota` (4 cores, 8 GiB memory cap, identical OTLP datasets, tested on the **shipped static musl binary** as well as glibc), the target is **parity with or faster/smaller than the best production baseline**:
 - **Structured logs** (5,000 logical streams, ~930 B raw JSON): `<= 57 B/line` (VictoriaLogs bar), ingest `>= 25k lines/s/core`.
 - **Unstructured / semi-structured logs** (Loghub-2.0): beat VictoriaLogs (`13.3 B/line`) and ClickHouse via Phase E2 deterministic CLP template splitting (`<= 8–10 B/line`).
 - **Traces** (Jaeger/OTel spans): `<= 76 B/span`, trace-by-ID lookup `<= 1 ms` via resident Unix socket.
@@ -28,103 +28,95 @@ Different streams have fundamentally different retention, durability, and fideli
 
 Configuration uses **global defaults with deterministic per-stream overrides**:
 - Global defaults live in `[storage]` and `[signals.{logs,traces,metrics}]`.
-- Per-stream overrides live in `[[streams]]` (matched by exact `service` name or single trailing prefix glob such as `service = "eval-*"` or `service = "agent-*"`; longest literal prefix wins, ties rejected at `vela config check` preflight):
-  - Any omitted field inherits the global default.
-  - Overridable fields per stream: `retention.max_age` (including `"0"` = age-unlimited up to byte budget), `retention.max_bytes`, `durability.sync_interval` (default `"1s"`, configurable down to `"250ms"` or `"0s"` for `per_batch` fsync), `traces.mode` (`off | errors_slow | summary | full`), `traces.slow_threshold_ms`, and `compression.level` (fast seal vs dense merge).
-- This replaces the 3,000-LOC cross-stream `pins.json` / `SnapshotFrontierV1` system: long-lived eval and agent datasets simply route to streams with long/unlimited `max_age` and optional `vela export` archives.
+- Per-stream overrides live in `[[streams]]` with canonical selectors:
+  - Optional `signal` (`"logs" | "traces" | "metrics"`; omitted matches all signals), so one service can keep logs 30d and traces 365d.
+  - `service` matched against the canonical unsanitized `service.name` (exact name or single trailing prefix glob such as `"eval-*"` or `"agent-*"`).
+  - **Deterministic precedence & preflight**: exact match strictly beats prefix glob; among globs, longest literal prefix wins; duplicate selectors or equal-length ties are rejected at `vela config check`. Every selector compiles into a fully validated effective policy at preflight (validating `red_metrics` interactions, trace modes, and budgets). Shortening `max_age` emits a preflight warning estimating bytes eligible for immediate reclamation.
+  - Overridable fields (omitted fields inherit global defaults): `retention.class` / `retention.max_age` (including `"0"` = age-unlimited up to byte cap), `retention.max_bytes` (class budget + global store hard cap), `durability.sync_interval` (default `"1s"`, configurable down to `"250ms"` or `"0s"` for `per_batch` fsync), `traces.mode` (`off | errors_slow | summary | full`), `traces.slow_threshold_ms`, and `compression.level`.
+  - Policy resolution runs **before** trace selection and RED processing; cross-service traces traversing mixed `traces.mode` streams reflect partial retention honestly in `trace_completeness`.
 
 ---
 
 ## 3. Storage Engine Architecture (Phase E)
 
-### 3.1 Logical Streams vs. Bounded Physical Writers (Fixing the 5,000-Stream RAM Trap)
+### 3.1 Physical Partition Key: `(signal, retention_class, received_day)`
 
-A naive "one 1–2 MiB per-core column builder per `(service, resource)` stream" explodes to 5–10 GiB × cores on workloads with 5,000 logical streams (such as the VM `logs-benchmark` dataset under an 8 GiB cap).
+To enforce independent age/byte retention without short-lived streams being held hostage by 365d streams — and to prevent clock-skewed producers (year 1970 or 2100) from exploding partitions or breaking retention:
+- **Partition & retention clock**: partition by owner **`received_unix_nano` day** (never untrusted producer event time); producer `time_unix_nano` is stored as a zone-map column with a configurable past/future acceptance window (rejecting and counting out-of-window events like VictoriaLogs).
+- **Retention-class isolation**: physical parts are partitioned by `(signal, retention_class, received_day)`. Incompatible retention classes **never** share a part and **never** merge together. Class byte caps and a store-wide hard disk cap enforce bounded space; per-stream/class loss watermarks live in root metadata outside removable day directories.
 
-Instead, Vela separates **logical stream identity** from **bounded physical write buffers** (following VictoriaLogs' production architecture):
-- **Logical `stream_id`**: compact integer ID mapped from `(signal, service.name, canonical resource attributes)` in a bounded per-partition stream dictionary.
-- **Bounded physical per-core staging buffer**: each ingest worker holds **one** shared columnar staging buffer capped by a global memory budget (`storage.ingest_buffer_bytes`, e.g. 64–128 MiB across all cores). Rows from all logical streams append into that buffer tagged with their `stream_id`.
-- **Seal / Flush (`1–5 s` or buffer cap)**: sort the staging buffer by `(stream_id, timestamp_u64, ingest_seq)`, split into contiguous single-stream blocks (~1–2 MiB uncompressed; sparse streams share a part without requiring separate writers or open FDs), encode each column, and publish one immutable **Part**.
+### 3.2 Logical Streams vs. Bounded Staging Buffers & Decoupled Seal Cadence
 
-### 3.2 Committed Offline-Readable Active Journal & Configurable Durability
+A naive per-`(service, resource)` builder explodes to 5–10 GiB × cores on 5,000-stream workloads, while sealing every 1–5s creates tiny ~23 KiB blocks that wreck zstd compression.
 
-To preserve **zero-SPOF offline reads** and **`vela pull` checkpoint proofs** while achieving SOTA write throughput:
-- **Logs & Traces**: before returning HTTP `200`, accepted OTLP batches are synchronously `write()`-appended as length-prefixed, CRC32C-checksummed frames into an active append-only journal (visible immediately in OS page cache to lock-free offline readers even before a columnar part seals).
-  - Process crash / `kill -9` loses **zero** acknowledged records (already in kernel page cache).
-  - Power-loss window is governed by configurable `durability.sync_interval` (default `1s` grouped `fsync`, overridable per stream down to `"0s"` / `per_batch`).
-  - `storage.synced_through` advances strictly after `fsync`, preserving `vela pull`'s crash-safe checkpoint proof (`req-p1a5c7`).
-- **Metrics WAL v2**: replace per-request JSON manifest rewrites and per-batch fsyncs with a binary append-only WAL:
-  - Series-ID dictionary records are persisted in the WAL **before** any dependent sample record referencing that ID.
-  - Each batch writes a checksummed committed prefix before ack; `fsync` runs on configurable `sync_interval` (default `1s`, or `"0s"` for strict per-batch durability).
-  - Explicitly amend ADR-0003 / `req-g7c4m2`: default mode acknowledges after committed-prefix `write()` (bounded power-loss window `sync_interval`); non-retryable HTTP `500` handling after uncertain post-visibility delta failures is preserved.
-  - Manifest updates happen only on immutable block/part seal, never per HTTP request.
+Therefore:
+- **Canonical vs. physical stream identity**: `OriginId.stream_id` uses the **stable canonical hash** of `(signal, service.name, canonical resource)` (immutable across days, merges, and restarts); compact integer stream IDs are strictly part-internal dictionary codes.
+- **Bounded per-core staging buffer**: each ingest worker holds one shared columnar staging buffer bounded by global `storage.ingest_buffer_bytes` (e.g. 64–128 MiB across all cores), tagged with `(retention_class, stream_id, lsn)`.
+- **Seal cadence decoupled from journal durability**: because the post-scrub journal already provides crash and power-loss durability, columnar parts seal only at **`>= 8–64 MiB` or `30–60 s`** (configurable), sorting by `(retention_class, stream_id, received_ts, lsn)`. Streams below a per-block row threshold pack into shared mixed blocks with a dict-coded `stream_id` column and are re-grouped into pure per-stream blocks during background merge.
 
-### 3.3 Atomic Generation Manifests, Tiered LSM Merges, and Safe Retention
+### 3.3 Post-Scrub Active Journal, Per-Durability-Class Group Commit, and Exact Journal-to-Part Handoff
 
-Direct `rmdir` of day directories or uncoordinated file replacement can race lock-free readers, cause double counting during compaction, or erase pruning watermarks.
+1. **Pre-persistence scrubbing invariant**: journal frames store **post-scrub, post-exception-normalization** canonical records (never raw pre-scrub OTLP wire bytes), compressed with `zstd -1` or `lz4` and CRC32C-checksummed (`crc32c` hardware acceleration), with monotonic `(journal_id, epoch, lsn)` assigned before acknowledgment.
+2. **Per-durability-class journals & `fallocate` WAL**:
+   - Maintain separate `fallocate`-preallocated journal segments per active durability class (`0s` strict, `250ms`, `1s` grouped) so `fdatasync` skips file-size metadata updates (PostgreSQL WAL technique).
+   - Maintain separate **visible** (`write()` complete) and **durable** (`fdatasync` complete) LSN watermarks. Schedule group commit by the **earliest outstanding deadline**; a mixed-stream OTLP request awaits its strictest required durability class before ack.
+   - `Vela-Log-Position` / `synced_through` receipts migrate to `(journal_id, epoch, lsn)` across `otlp.md`, `metrics.md`, `spec/openapi.yaml`, and ADR-0003.
+   - On unclean restart, detect CRC torn tails and emit a durable `power_loss_gap` covering `(synced_through, last_acked]` so overlapping queries report `coverage: "partial"`.
+3. **Metrics WAL v2**: binary append-only WAL persisting series-ID dictionary entries strictly **before** dependent sample frames; default ack after committed-prefix `write()` (preserving non-retryable `500` after uncertain post-visibility delta failures) with configurable `sync_interval` (default `1s`, `"0s"` for strict per-batch); manifest updates occur only on block/part seal.
+4. **Atomic `CURRENT` Generation Manifest & Zero-Gap/Zero-Duplicate Handoff**:
+   - Every `CURRENT` manifest atomically publishes `(active_parts[], journal_incorporated_lsn_through, pruned_through_watermarks)` after fsyncing all new part files AND the part directory, then fsyncing the manifest, atomically renaming `CURRENT`, and fsyncing the store directory.
+   - Lock-free readers read `CURRENT`, pin the active journal tail (`> journal_incorporated_lsn_through`) plus active parts, deduplicate any boundary overlap strictly by monotonic `lsn`, and report any missing sequence range as `partial`.
+   - Superseded parts use **delayed unlink** (grace `>= 2 × max_wall_ms`); readers open part files on demand and retry `CURRENT` up to 3 times on `ENOENT` (returning `partial` + `concurrent_compaction` if exhausted). Journal segments truncate **strictly after** `CURRENT` fsync confirms all contained records are covered by published parts.
+   - Records preserve immutable `OriginId` `(node_id, canonical_stream_id, epoch, generation, ordinal)` across merges.
 
-Therefore, every partition (`data/<signal>/<day>/` plus root store metadata) uses an **atomic generation manifest (`CURRENT`)**:
-- **Publication**: write immutable part files → `fsync` files → write new `manifest-<gen>` (recording the exact active part set, per-part `[min_ts, max_ts]` and stream sets, and exact `pruned_through` watermarks) → `fsync` manifest → atomic rename `CURRENT` → `fsync` directory.
-- **Logical `OriginId` stability across merges**: records retain their immutable `(node_id, epoch, generation, ordinal)` origin columns (delta/bitpacked) across LSM merges so `OriginId` never mutates during compaction.
-- **Lock-free readers**: read `CURRENT` once, pin the referenced immutable parts by opening their descriptors, and if a concurrent reclamation removes a superseded part before open, retry `CURRENT` discovery once (bounded retry).
-- **Tiered LSM merges**: merge small parts into larger parts with bounded fan-in, bounded scratch budget, and tracked write amplification; retire old parts only after the replacement `manifest-<gen+1>` is committed via `CURRENT`.
-- **Day retention**: when all parts in a day partition fall outside every stream's retention window (respecting per-stream `max_age` overrides; late data or long-retention streams live in their own retention tier/parts so a short-retention sweep never drops a 365d stream), record the updated `pruned_through` watermark in the next committed `CURRENT` manifest **first**, then unlink the retired day directory.
+### 3.4 SOTA-Beating Columnar Encodings & Rust/Linux Systems Optimizations
 
-### 3.4 Columnar Encodings (Lossless, SOTA-Beating)
-
-| Column Kind | Encoding | Notes / Correctness Guardrails |
+| Layer / Column | Production-Proven + Cutting-Edge Choice | Correctness & SOTA Rationale |
 |---|---|---|
-| **Timestamps (`time_unix_nano`, `observed`, `received`)** | Unsigned `u64` base + checked wider (`i128` / unsigned zigzag) Delta or Delta-of-Delta + SIMD bitpacking + zstd | Preserves full `u64` domain (never narrows to `i64`); raw `u64` fallback on extreme gaps; preserves absent (`0`) vs present distinction. |
-| **Low-cardinality metadata (`service`, `severity`, `scope`, `event_name`)** | `Const` (0 B/row when constant in block) or `Dictionary` (bitpacked codes) + zstd | `Const` columns short-circuit filter evaluation at $O(1)$ per block. |
-| **`trace_id` / `span_id` / `parent_span_id`** | Raw `16 B` / `8 B` binary (zero hex expansion) + zstd | Merged big parts build a sorted `trace_id -> block_id` side index + per-part `BinaryFuse8` filter. |
-| **Dynamic OTLP attributes** | Per-block column cap (e.g. top-K frequent keys get dedicated typed columns: `const`, `dict`, `int64/u64`, `f64`, `bool`, `string`); remaining long-tail keys spill into one **overflow column** (key-dict + typed value array) | Each block header records an explicit `overflow_keys` presence filter/bloom so a missing dedicated column **never** causes a false-negative prune when the key lives in overflow (or uses a literal dotted key). |
-| **Numeric & Metric Values** | Integers: Delta + SIMD bitpacking + zstd. Floats: **VM-style exact decimal mantissa/exponent** (lossless 64-bit only, never lossy `precisionBits < 64`) or **DuckDB ALP / `pco`** with raw IEEE-754 bit fallback preserving `-0.0` and NaN payloads (including Prometheus stale markers). | Targets `<= 0.5–0.6 B/sample` on node_exporter and GB/s SIMD decode. |
-| **Log Body (Phase E1 → E2)** | Phase E1: length-prefixed UTF-8/bytes column + zstd. Phase E2: **Uber CLP deterministic lossless template splitting** (`logtype` dict + numeric variable columns + dict variable column) with **per-row byte-exact round-trip fallback** to raw string whenever `decode(encode(s)) != s`. | Beats VictoriaLogs/ClickHouse by 1.5–2.5× on free-text logs; substring/infix queries fall back cleanly when CLP variables cannot be pruned safely. |
+| **Allocator & Hashing** | `mimalloc` global allocator on static musl; `hashbrown` + seeded `foldhash` on hot-path dicts/maps; worker-level attribute key interning | Eliminates musl multi-thread malloc bottleneck (huge ingest CPU gain) without proc-macro bloat; seeded hash preserves HashDoS safety. |
+| **3-Timestamp Packing** | Primary `effective_ts` (`u64`, checked wider delta/DoD + **FastLanes 1024-lane transposed SIMD bitpacking** + zstd); `(time - received)` & `(observed - received)` as signed deltas (typically const `0`) + presence bitmap for absent (`0` never pollutes deltas). Metrics share one timestamp vector across series in the same scrape batch. | Preserves full `u64` domain; amortizes node_exporter timestamps to ~0 B/sample. |
+| **Trace & Span IDs** | Raw `16 B` / `8 B` binary; **per-block `trace_id` dict encoding** (5–50 spans/trace shrinks 16 B → 1–2 B) + `parent_span_id` encoded as **in-block row index** (with raw 8 B fallback); global `trace_id -> [first_ts, last_ts]` side index + per-part `BinaryFuse8` + merged sorted `trace_id -> block` map. | Saves ~20 B/span inside the 76 B/span budget and keeps 365d multi-day Agent trace lookups $O(1)$ without probing every part. |
+| **Dynamic OTLP Attributes** | Per-block column cap (top-K keys get dedicated typed columns with adaptive per-page codec: `const` / RLE / dict / FSST / delta-bitpack / raw + zstd); long-tail keys spill into one **overflow column** (key-dict + typed value array). Block header carries `overflow_keys` presence filter so missing dedicated columns never false-negative prune. | Handles arbitrary OTel schemas with zero schema rigidity and zero false negatives. |
+| **Floats & Metrics** | Exact lossless 64-bit decimal mantissa/exponent + delta/DoD + zstd, or **DuckDB ALP / `pco`** with per-value round-trip check and raw IEEE-754 fallback (preserving `-0.0` and NaN/stale payloads). | Hits `<= 0.5–0.6 B/sample` with GB/s SIMD decode. |
+| **Log & Structured Bodies** | Explicit typed OTLP body column (handling arrays, kvlists, bytes, non-finite floats, reserved-key objects losslessly). **Phase E2 Uber CLP** deterministic lossless template splitting applies **strictly to UTF-8 string bodies** with per-row byte-exact round-trip fallback; substring/infix queries bypass template pruning when unsafe. | Beats VictoriaLogs/ClickHouse by 1.5–2.5× on free-text logs while remaining 100% OTLP-lossless. |
+| **Linux I/O & Compaction** | `fallocate` journals; `sync_file_range` progressive writeback on big part writes (RocksDB `bytes_per_sync`); `posix_fadvise(DONTNEED)` post-merge to protect hot query page cache; ClickHouse-style **vertical merge** for wide schemas to cap compaction RAM. | Prevents fsync latency spikes, page-cache eviction, and wide-schema merge OOMs. |
 
 ---
 
-## 4. Query Execution, Pruning, and Pre-Aggregates (Phase E/F)
+## 4. Vectorized Query Execution, Pruning, and Pre-Aggregates (Phase E/F)
 
-### 4.1 5-Layer No-False-Negative Pruning Cascade
-1. **Day / Retention Partition** (`[day_min_ts, day_max_ts]` vs query range).
-2. **Part Metadata** (`min_ts`, `max_ts`, `stream_id` set, per-part `trace_id` Binary Fuse Filter).
-3. **Block Header** (stream match, severity bitset, numeric column min/max, `const` column $O(1)$ match/reject, overflow-key presence check).
-4. **Per-`(block, column)` 3-wise Binary Fuse Filter (`xorf`)** (~9 bits/key, ~0.39% FP, ~3.5 ns/probe vs ~17 ns for Bloom). Only applied to provably necessary equality / whole-token predicates across every representation (dedicated column AND overflow); missing/damaged/unsuitable filters fall back to column decode so **zero false negatives** can occur.
-5. **Selective Column Decode + Vectorized Late Materialization**: decode filter columns first into tight contiguous slices, evaluate SIMD / auto-vectorized predicates to build a bitmask selection vector, and decode projected columns **only for surviving rows**.
-
-### 4.2 Safe Newest-First Top-N Early Exit
-Because late-arriving data can create parts with overlapping time ranges, early exit **never** stops in arbitrary physical part order. Instead:
-- Maintain a max-heap over candidate parts/blocks ordered by proven `(max_ts, tie_key)`.
-- Emit matches from the highest upper-bound block first; stop early **only** once `N` rows (or the byte cap) are collected and every remaining unvisited part/block has `max_ts < N-th accepted row's (ts, tie_key)`.
-- Strictly separated from full-population aggregates and trace completeness scans.
-
-### 4.3 Pre-Drop RED & Mergeable Pre-Aggregates (Materialized Views)
-- **Pre-drop RED preservation**: under `signals.traces.mode = "errors_slow"`, healthy spans are discarded before storage. Therefore RED metrics **remain a pre-drop streaming accumulator** (never reconstructed from post-drop trace parts), flushing into the same mergeable aggregate/metric state format (`vela_span_calls_total`, `vela_span_duration_seconds` OTel exponential histogram).
-- **Mergeable per-part pre-aggregates (AggregatingMergeTree model)**: for retained logs, metrics, and full-mode traces, seal computes mergeable aggregate states (exact `i128` counts/sums, min/max, OTel base-2 exponential histograms) per part and merges them during compaction. Alert rules and dashboards read pre-aggregates while preserving receive-time / write-sequence ordering for alert recomputation.
-
-### 4.4 Ingest & Resident Query Latency
-- **Zero-copy OTLP decode**: upgrade `vela-otlp` to borrowed view decoding writing straight into column builders (avoiding per-string heap allocations).
-- **Resident Unix Query Socket (Phase D)**: `vela serve` exposes one `SO_PEERCRED` (`getpeereid` on macOS) Unix socket enforcing `ExecPolicy` ceilings, eliminating the 2–20 ms CLI cold-start tax for local agents and `vela uplink` drill-down while keeping lock-free offline CLI reads intact.
+1. **5-Layer No-False-Negative Pruning Cascade**: retention/day partition → part metadata (`min_ts`, `max_ts`, stream set, `trace_id` Binary Fuse) → block header (severity bitset, numeric min/max, `const` shortcuts, `overflow_keys` check) → per-`(block, col)` **3-wise Binary Fuse Filter (`xorf`)** (~9 bits/key, ~3.5 ns/probe) → selective column decode.
+2. **Vectorized Execution & Dictionary-Code Pushdown**:
+   - 1,024–2,048-row selection vectors; evaluate predicates **once per unique dictionary entry** to produce a code bitmap, then intersect bitmasks across filter columns before decoding projected columns (late materialization); low-cardinality `GROUP BY` indexes directly by dictionary code array.
+   - `memchr::memmem` for substring search, `simdutf8` for UTF-8 validation, runtime-dispatched AVX2/NEON kernels with scalar differential parity tests.
+3. **Safe Global Newest-First Top-N Early Exit**:
+   - Maintain a bounded candidate heap ordered by complete ordering tuples `(ts, tie_key)`, treating unsealed active journal frames as `+∞`.
+   - Finalize the newest contiguous suffix (respecting both `max_rows` and `max_bytes` caps) **only** once every unvisited block/part has proven strict `max_ts < N-th accepted row's ts` (preserving ADR-0004 `discard_max_ts` for federation).
+4. **Pre-Drop RED & Eligible Pre-Aggregates (Materialized Views)**:
+   - Under `errors_slow`, RED remains a **pre-drop streaming accumulator** (never reconstructed from post-drop trace parts), flushing into the same mergeable aggregate format (`u64` counts, `i128` sums, OTel base-2 exponential histograms).
+   - Per-part pre-aggregates are built only for **declared rule/dashboard MVs and fixed RED** with explicit eligibility metadata (supported dimensions, time buckets, predicates, state versions, completeness); partial buckets or arbitrary filters decode raw rows, verified against forced raw scans.
+5. **Zero-Copy OTLP Decode & Resident Unix Socket (Phase D)**:
+   - Borrowed view OTLP decoding writes directly into per-core staging buffers.
+   - `vela serve` exposes one `SO_PEERCRED` (`getpeereid` on macOS) Unix query socket enforcing `ExecPolicy`, eliminating 2–20 ms CLI startup overhead while preserving lock-free offline CLI diagnostics.
 
 ---
 
 ## 5. Honest `bench/sota` Harness Improvements
 
-To ensure every Phase D/E claim is measured honestly:
-1. **Validate every timed query answer** (outside the timed interval) against ground truth, requiring `coverage == complete` and zero silent truncation or exit-3 acceptance.
-2. **Report two distinct query modes**:
-   - **Offline CLI mode** (zero-SPOF direct disk read, `vela serve` stopped — current gate);
-   - **Resident Unix socket mode** (same limits and semantics, `vela serve` running — fair apples-to-apples latency comparison against ClickHouse/VictoriaLogs/VictoriaMetrics daemons), also accounting for resident RSS and shutdown/compaction CPU.
+1. **Validate every timed query answer** outside the timed window against ground truth, requiring `coverage == complete` and failing on exit 3, silent truncation, or ingest/seal errors.
+2. **Measure the real shipped static musl binary** (with `mimalloc`), not only glibc debug/release builds.
+3. **Report both steady-state (including uncompacted journal, no forced `maintain`) and post-merge footprints**, plus **both offline CLI and resident Unix socket** query latencies, resident peak RSS, compaction write amplification, and forced-scan differential / crash-recovery gates.
 
 ---
 
-## 6. Post-Phase E Minimal Rebuilds (Agent Full-Sequence Tracing & Evals)
+## 6. Post-Phase E Minimal OTLP-Native Rebuilds (Agent Full-Sequence Tracing & Evals)
 
-Once Phase D (Unix socket) and Phase E (columnar engine + per-stream overrides) are green on `bench-sota`, rebuild only the two thin, strictly single-owner primitives (~300–500 LOC each, zero multi-tenancy, zero extra HTTP ports):
+Built cleanly on top of Phase D/E with **zero proprietary client SDKs** and **zero extra HTTP ports** (~300–500 LOC each, single-owner):
 
-1. **Simple Local Blob Store (`<data_dir>/blobs/`)**:
-   - Solves $O(N^2)$ multi-turn agent context blowup **genuinely**: callers store immutable **per-message / per-chunk** blobs (`sha256` content-addressed, zstd-compressed in simple append-only packs + standalone large files) and attach lightweight **append-only prefix reference lists** (`base_ref` + `[new_chunk_sha256, ...]`) to spans/events rather than hashing concatenated whole prompts on every turn.
-   - Blobs are scrubbed (or explicitly marked unredacted per policy) and durably committed before referencing telemetry is emitted; GC retains blobs reachable from active retention windows, annotations, and exported session bundles.
-2. **Simple Append-Only Annotations Store (`<data_dir>/annotations/`)**:
-   - Single-owner append-only log/columnar table `(target_id, key, source, value, recorded_ns, note?, blob_refs?)` with independent retention (default 365d / configurable `"0"`), latest-write-wins per `(target_id, key, source)` with full history preserved, queryable through `vela query` / `vela exec` / stdio MCP.
-   - Paired with per-stream long retention (`max_age = "365d"` / `"0"`) and `vela export --run-id / --session-id` archives, this covers frontier eval workflows at <10% of the retired code size.
+1. **Transparent OTLP-Native Local Blob Store (`<data_dir>/blobs/`)**:
+   - Clients continue emitting standard OTel GenAI attributes (e.g. `gen_ai.input.messages`, large tool outputs) over standard OTLP/HTTP.
+   - At ingest, Vela chunks per message, **scrubs first** (preserving `req-a0f001`), hashes the post-scrub chunk (`sha256`), writes immutable zstd-packed blobs under a bounded pending-upload lease, and stores a compact append-only prefix reference list (`base_ref` + `[new_chunk_sha256, ...]`, bounded chain depth with periodic checkpoints) on the span/event — achieving genuine $O(N)$ storage with zero client SDK changes and zero hash-vs-scrub mismatch.
+   - **Zero-row-scan Blob GC**: every columnar Part's metadata carries a sorted, compressed `blob_ref_set`; GC marks strictly by unioning live Part metadata sets + active journals + annotations + exported bundles (with transitive marking across prefix chains and crash-safe pack compaction).
+2. **OTLP-Native Append-Only Annotations (`<data_dir>/annotations/`)**:
+   - Ingested via standard OTLP log events (`event_name = "vela.annotation.*"`) into an independent long-retention stream `(target_id, key, source, value, recorded_ns, note?, blob_refs?)` (default `max_age = "365d"` or `"0"`), latest-write-wins per `(target_id, key, source)` with full history preserved, queryable through `vela query` / `vela exec` / stdio MCP.
+   - Combined with `[[streams]]` long retention and `vela export --run-id / --session-id`, this delivers complete agent trajectory analysis and frontier eval support at <10% of the retired code footprint.
