@@ -490,6 +490,80 @@ impl<'a> Page<'a> {
         Ok((data, truncated))
     }
 }
+type Visit<'a> = &'a mut dyn FnMut(&Position, &LogRecord, Option<&Definition>);
+type Issues = Result<Vec<String>, vela_fs::FsError>;
+enum Seen<'a> {
+    Record(&'a Position, &'a LogRecord, Option<&'a Definition>),
+    End(Issues),
+}
+
+/// Records that a worker read ahead of their turn.
+const AHEAD: usize = 64;
+
+/// Read each of `dirs` with `read`, and show what they have in their order.
+fn visit_all(
+    dirs: &[std::path::PathBuf],
+    threads: usize,
+    read: &(impl Fn(&std::path::Path, Visit<'_>) -> Issues + Sync),
+    wanted: &(impl Fn(&LogRecord) -> bool + Sync),
+    mut show: impl FnMut(usize, Seen<'_>),
+) {
+    use std::sync::{Mutex, mpsc};
+    type Batch = Vec<(Position, LogRecord, Option<Definition>)>;
+    let threads = threads.min(dirs.len());
+    if threads < 2 {
+        for (at, dir) in dirs.iter().enumerate() {
+            let end = read(dir, &mut |pos, rec, def| {
+                show(at, Seen::Record(pos, rec, def));
+            });
+            show(at, Seen::End(end));
+        }
+        return;
+    }
+    let (senders, receivers): (Vec<_>, Vec<_>) = dirs
+        .iter()
+        .map(|_| mpsc::sync_channel::<Result<Batch, Issues>>(1))
+        .unzip();
+    // In their order, so that the one whose turn it is never waits for another.
+    let next = Mutex::new(dirs.iter().zip(senders));
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| {
+                loop {
+                    let taken = next
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .next();
+                    let Some((dir, sender)) = taken else { break };
+                    let mut batch = Batch::new();
+                    let end = read(dir, &mut |pos, rec, def| {
+                        if wanted(rec) {
+                            batch.push((pos.clone(), rec.clone(), def.cloned()));
+                            if batch.len() >= AHEAD {
+                                let _ = sender.send(Ok(std::mem::take(&mut batch)));
+                            }
+                        }
+                    });
+                    let _ = sender.send(Ok(batch));
+                    let _ = sender.send(Err(end));
+                }
+            });
+        }
+        for (at, receiver) in receivers.into_iter().enumerate() {
+            for message in receiver {
+                match message {
+                    Ok(batch) => {
+                        for (pos, rec, def) in &batch {
+                            show(at, Seen::Record(pos, rec, def.as_ref()));
+                        }
+                    }
+                    Err(end) => show(at, Seen::End(end)),
+                }
+            }
+        }
+    });
+}
+
 pub(super) fn scan(ctx: &QueryContext, q: &QueryV1) -> Result<LocalExecTuple> {
     let (node, pruned) = local_fence(ctx);
     let fence = (ctx.node_id.clone(), node.clone(), pruned);
@@ -532,40 +606,55 @@ pub(super) fn scan(ctx: &QueryContext, q: &QueryV1) -> Result<LocalExecTuple> {
         _ => None,
     };
     let mut answered = false;
-    for dir in dirs {
-        let stream = vela_core::batch::digest(
-            dir.strip_prefix(ctx.data_dir.as_deref().unwrap_or(&dir))
-                .ok()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or(&dir)
-                .as_os_str()
-                .as_encoded_bytes(),
-        );
-        let result = vela_fs::compute::visit_committed_matching(
-            &dir,
-            q.range.from_ms,
-            false,
-            scan_spec.as_ref(),
-            &ctx.pacer(),
-            |pos: &Position, rec, def| {
+    let streams: Vec<String> = dirs
+        .iter()
+        .map(|dir| {
+            let name = dir.strip_prefix(ctx.data_dir.as_deref().unwrap_or(dir));
+            let name = name.ok().filter(|p| !p.as_os_str().is_empty());
+            vela_core::batch::digest(name.unwrap_or(dir).as_os_str().as_encoded_bytes())
+        })
+        .collect();
+    visit_all(
+        &dirs,
+        // The records of a trace are few. Others go to the page at once.
+        if matches!(q.operation, OperationV1::Trace { .. }) {
+            ctx.pacer().limits.max_threads
+        } else {
+            1
+        },
+        &|dir, visit| {
+            vela_fs::compute::visit_committed_matching(
+                dir,
+                q.range.from_ms,
+                false,
+                scan_spec.as_ref(),
+                &ctx.pacer(),
+                visit,
+            )
+        },
+        // Batches of other records would only take memory.
+        &|rec| match &q.operation {
+            OperationV1::Trace { trace_id, .. } => rec.trace_id.as_ref() == Some(trace_id),
+            _ => true,
+        },
+        |at, seen| match seen {
+            Seen::Record(pos, rec, def) => {
                 let place = Place {
                     node: &node,
-                    stream: &stream,
+                    stream: &streams[at],
                     generation: pos.generation,
                     ordinal: pos.last_ordinal,
                     epoch: pos.epoch.as_deref(),
                 };
                 page.observe(&ctx.node_id, &place, rec, def);
-            },
-        );
-        match result {
-            Ok(v) => {
-                answered = true;
-                reasons.extend(v);
             }
-            Err(_) => reasons.push("scan_error".into()),
-        }
-    }
+            Seen::End(Ok(issues)) => {
+                answered = true;
+                reasons.extend(issues);
+            }
+            Seen::End(Err(_)) => reasons.push("scan_error".into()),
+        },
+    );
     let coverage = if !answered {
         Coverage::Unavailable
     } else if reasons.is_empty() {

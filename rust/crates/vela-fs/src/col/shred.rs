@@ -1166,12 +1166,21 @@ impl<'a> Lines<'a> {
             Some(Column::Numbers(lengths)) if lengths.len() == lines => lengths.clone(),
             _ => return Err(damaged()),
         };
+        let others = self
+            .columns
+            .iter_mut()
+            .find(|(id, _)| id.0 == Part::Other)
+            .map(|(_, column)| std::mem::replace(column, Column::Bits(Vec::new())));
+        let others = match &others {
+            Some(Column::Others(others)) => Some(others),
+            _ => None,
+        };
         let start = out.len();
         let (mut row, mut other) = (0, 0);
         for (line, len) in lengths.into_iter().enumerate() {
             let before = out.len();
-            let kept = match self.column(Part::Other) {
-                Some(Column::Others(others)) if others.is_other[line] => {
+            let kept = match others {
+                Some(others) if others.is_other[line] => {
                     match others.known[other] {
                         Ok(number) => {
                             let text = definitions.get(number as usize).ok_or_else(damaged)?;

@@ -285,34 +285,48 @@ fn read_nested(input: &mut Source<'_>, count: usize, depth: u8) -> io::Result<Te
         PLAIN => {
             let bytes = input.blob()?;
             input.charge(bytes.len())?;
-            for len in read_numbers(input, count, None)? {
-                let start = out.bytes.len();
-                let end = usize::try_from(len)
-                    .ok()
-                    .and_then(|len| len.checked_add(start));
-                let text = end.and_then(|end| bytes.get(start..end));
-                out.push(text.ok_or_else(damaged)?)?;
-            }
-            if out.bytes.len() != bytes.len() {
+            if bytes.len() > MAX_DECODED {
                 return Err(damaged());
             }
+            let mut end = 0_u64;
+            for len in read_numbers(input, count, None)? {
+                end = end.checked_add(len).ok_or_else(damaged)?;
+                if end > bytes.len() as u64 {
+                    return Err(damaged());
+                }
+                out.ends.push(end as u32);
+            }
+            if end != bytes.len() as u64 {
+                return Err(damaged());
+            }
+            out.bytes = bytes.to_vec();
         }
         HEX => {
-            const DIGIT: &[u8; 16] = b"0123456789abcdef";
+            const PAIRS: [[u8; 2]; 256] = {
+                let digits = b"0123456789abcdef";
+                let mut pairs = [[0; 2]; 256];
+                let mut byte = 0;
+                while byte < 256 {
+                    pairs[byte] = [digits[byte >> 4], digits[byte & 15]];
+                    byte += 1;
+                }
+                pairs
+            };
             let width = usize::try_from(input.number()?).map_err(|_| damaged())?;
             let bytes = input.blob()?;
             if width == 0 || Some(bytes.len()) != count.checked_mul(width) {
                 return Err(damaged());
             }
             input.charge(bytes.len() * 2)?;
-            out.bytes.reserve_exact(bytes.len() * 2);
-            for text in bytes.chunks_exact(width) {
-                for &b in text {
-                    out.bytes.push(DIGIT[usize::from(b >> 4)]);
-                    out.bytes.push(DIGIT[usize::from(b & 15)]);
-                }
-                out.end()?;
+            if bytes.len() * 2 > MAX_DECODED {
+                return Err(damaged());
             }
+            out.bytes.resize(bytes.len() * 2, 0);
+            for (pair, &byte) in out.bytes.chunks_exact_mut(2).zip(bytes) {
+                pair.copy_from_slice(&PAIRS[usize::from(byte)]);
+            }
+            out.ends
+                .extend((1..=count).map(|at| (at * width * 2) as u32));
         }
         DECIMAL | DIGITS => {
             let lens = if form == DIGITS {

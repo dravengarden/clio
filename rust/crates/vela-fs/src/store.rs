@@ -1399,6 +1399,42 @@ fn remove_active_and_sidecar(path: &Path) -> io::Result<u64> {
 /// Up to this much raw text, a segment is written to memory first.
 const MAX_SEALED_IN_MEMORY: u64 = 64 * 1024 * 1024;
 
+/// How many generations are sealed at once. Each takes some blocks of memory,
+/// and those of many streams often fill up together.
+const MAX_SEALING: usize = 4;
+
+/// One of a few places to seal a generation, until it is dropped.
+struct Sealing;
+static SEALING: (std::sync::Mutex<usize>, std::sync::Condvar) =
+    (std::sync::Mutex::new(0), std::sync::Condvar::new());
+impl Sealing {
+    fn wait() -> Self {
+        static PLACES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let places = *PLACES.get_or_init(|| {
+            std::thread::available_parallelism().map_or(1, |n| n.get().min(MAX_SEALING))
+        });
+        let busy = SEALING
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut busy = SEALING
+            .1
+            .wait_while(busy, |busy| *busy >= places)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *busy += 1;
+        Self
+    }
+}
+impl Drop for Sealing {
+    fn drop(&mut self) {
+        *SEALING
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) -= 1;
+        SEALING.1.notify_one();
+    }
+}
+
 /// Seal `active-<n>.jsonl` as `seg-<n>.col` and `seg-<n>.idx.json`. The bytes
 /// of both are known and reserved before any file is created when a global
 /// [`crate::DiskBudgetHook`] is attached (R10#19, R11#7, R11#8). `false` keeps
@@ -1419,13 +1455,37 @@ pub(crate) fn compress_with_delta_budgeted_with_access(
     if prefix_len == 0 {
         return remove_empty(dir, &active, disk_budget);
     }
+    let _place = Sealing::wait();
+    let seal = || seal_prefix(dir, n, &active, prefix_len, zstd_level, disk_budget, access);
+    // A thread of its own gives its memory back when it ends. The caller is one
+    // of many that live as long as their streams.
+    std::thread::scope(|scope| {
+        let thread = std::thread::Builder::new().name("vela-seal".into());
+        match thread.spawn_scoped(scope, seal) {
+            Ok(thread) => thread
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+            Err(_) => seal(),
+        }
+    })
+}
+
+fn seal_prefix(
+    dir: &Path,
+    n: u64,
+    active: &Path,
+    prefix_len: u64,
+    zstd_level: i32,
+    disk_budget: Option<&dyn crate::DiskBudgetHook>,
+    access: fs_security::EvidenceAccess,
+) -> Result<bool, FsError> {
     let mut id = [0; 16];
     getrandom::getrandom(&mut id).map_err(|e| io::Error::other(e.to_string()))?;
     // Both passes over a large generation write the same bytes.
     let write = |target: Target| -> io::Result<(SegmentMeta, Written)> {
         let writer = Writer::new(target, n, id, zstd_level)?;
         let mut builder = SummaryBuilder::with_columns(prefix_len, writer);
-        let raw = summarize_prefix(&active, prefix_len, &mut builder)?;
+        let raw = summarize_prefix(active, prefix_len, &mut builder)?;
         let (mut meta, written) = builder.finish_columns()?;
         meta.file = layout::col_name(n);
         meta.compressed_bytes = written.len;
@@ -1475,7 +1535,7 @@ pub(crate) fn compress_with_delta_budgeted_with_access(
         out.sync_all()?;
         drop(out);
         // Every chunk has to be intact, and the lines the same as the raw ones (R16#18).
-        if !compressed_matches_committed_raw(&pinned.path, &active) {
+        if !compressed_matches_committed_raw(&pinned.path, active) {
             return Err(FsError::Io(io::Error::other("columnar segment mismatch")));
         }
         match pinned.sync_and_publish(&seg)? {
@@ -1493,7 +1553,7 @@ pub(crate) fn compress_with_delta_budgeted_with_access(
             return Err(err);
         }
         let idx_len = idx.metadata().map_or(0, |m| m.len());
-        let removed_raw = remove_active_and_sidecar(&active)?;
+        let removed_raw = remove_active_and_sidecar(active)?;
         sync_dir(dir);
         Ok((meta.compressed_bytes.saturating_add(idx_len), removed_raw))
     })();
