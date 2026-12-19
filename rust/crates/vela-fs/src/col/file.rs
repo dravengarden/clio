@@ -1042,17 +1042,6 @@ pub(crate) fn is_columnar(path: &std::path::Path) -> io::Result<bool> {
     Ok(start == MAGIC)
 }
 
-/// The length of the raw copy of the segment at `path`. `None` for a format that
-/// does not say.
-pub(crate) fn raw_len_of(path: &std::path::Path) -> io::Result<Option<u64>> {
-    if path.extension().is_none_or(|ext| ext != "col") {
-        return Ok(None);
-    }
-    let mut file = crate::fs_security::open_regular_file_read(path)?;
-    let footer = Footer::decode(read_footer(&mut file)?)?;
-    Ok(Some(footer.raw_len))
-}
-
 /// Check the filters and the catalog of the segment at `path`.
 pub(crate) fn extras_of(path: &std::path::Path) -> io::Result<usize> {
     let mut file = crate::fs_security::open_regular_file_read(path)?;

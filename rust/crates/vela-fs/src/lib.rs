@@ -380,8 +380,9 @@ pub fn read_columnar_segment(path: &Path) -> io::Result<Box<dyn io::Read>> {
 /// Whether the filters and the catalog of a sealed payload are intact. Only a
 /// columnar one has them.
 pub(crate) fn extras_intact(path: &Path) -> bool {
-    path.extension().is_none_or(|ext| ext != "col") && !path.to_string_lossy().contains(".col.")
-        || col::file::extras_of(path).is_ok()
+    // A temporary file has more after the extension.
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    !(name.ends_with(".col") || name.contains(".col.")) || col::file::extras_of(path).is_ok()
 }
 
 /// `format` of version 8.

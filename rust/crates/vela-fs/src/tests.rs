@@ -162,7 +162,7 @@ fn records_are_readable_before_and_after_compression_exactly_once() {
 #[test]
 fn recovery_handles_every_interrupted_compression_step() {
     for step in 0..4 {
-        let tmp = TempDir::new(&format!("recover{step}"));
+        let tmp = TempDir::new(&format!("recover.col.{step}"));
         let dir = &tmp.0;
         {
             let mut store = LogFsStore::open(dir, None).expect("open");
