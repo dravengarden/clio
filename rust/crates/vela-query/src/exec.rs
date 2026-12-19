@@ -639,7 +639,7 @@ allowed_ops = ["status", "errors.top"]
 }
 
 #[test]
-fn continuations_and_plans_require_explicit_features() {
+fn trace_continuation_requires_explicit_feature() {
     let hello = serde_json::json!(ExecPolicy::default().hello("test"));
     for (op, refusal) in [
         (
