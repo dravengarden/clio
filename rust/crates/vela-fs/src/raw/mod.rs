@@ -286,10 +286,17 @@ impl Frame {
 struct ActiveWal {
     file: u64,
     base_sequence: u64,
+    /// Original WAL2 header epoch when `manifest.epoch` rotated on an unclean
+    /// recovery that could not seal due to `StorageFull`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    epoch: Option<String>,
 }
 impl ActiveWal {
     fn name(&self) -> String {
         format!("wal2-{}", self.file)
+    }
+    fn header_epoch<'a>(&'a self, manifest_epoch: &'a str) -> &'a str {
+        self.epoch.as_deref().unwrap_or(manifest_epoch)
     }
 }
 
@@ -356,6 +363,15 @@ impl Manifest {
                 .epoch
                 .bytes()
                 .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+            || m.active_wal
+                .as_ref()
+                .and_then(|a| a.epoch.as_deref())
+                .is_some_and(|e| {
+                    e.len() != 32
+                        || !e
+                            .bytes()
+                            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+                })
             || m.pruned > 0 && m.pruned_through.is_none()
             || m.frames.iter().any(|f| {
                 f.first == 0
@@ -767,20 +783,18 @@ fn scan(
             let wal_path = root.join(active.name());
             let _wal_pin = Pin::new(&wal_path);
             let mut scan_budget = query.map(|(plan, _, pace, _)| {
-                let lim = (pace
+                let mem_lim = pace
                     .limits
                     .max_memory_bytes
-                    .min(plan.plan.limits.max_intermediate_bytes as usize)
-                    as u64
-                    / SAMPLE_BYTES)
-                    .max(1);
-                wal2::ScanBudget::new(Some(pace), Some(lim))
+                    .min(plan.plan.limits.max_intermediate_bytes as usize);
+                let lim = (mem_lim as u64 / SAMPLE_BYTES).max(1);
+                wal2::ScanBudget::new(Some(pace), Some(lim), Some(mem_lim))
             });
             let scanned = secure::open_regular_file_read(&wal_path).and_then(|file| {
                 wal2::scan(
                     &file,
                     active.file,
-                    &m.epoch,
+                    active.header_epoch(&m.epoch),
                     active.base_sequence,
                     Some((from_ns, through_ns)),
                     filter,
@@ -847,15 +861,23 @@ fn scan(
             }
         }
         let visible_high = m.high.max(wal2_last_seq);
-        let wal2_dirty = root
-            .join(writer::WAL2_ACTIVE_MARKER)
-            .try_exists()
-            .unwrap_or(true);
-        let durable = if m.active_wal.is_some() && !wal2_dirty && !damaged {
-            visible_high
+        // Never infer WAL2 durability from absence of `WAL2_ACTIVE`: require a
+        // verified CRC32C `WAL2_SYNCED` proof matching `(m.epoch, active.file)`
+        // written strictly after `fdatasync` succeeded.
+        let proof_high = if damaged {
+            0
         } else {
-            m.synced_high.unwrap_or(m.high).min(visible_high)
+            m.active_wal
+                .as_ref()
+                .filter(|active| active.epoch.is_none())
+                .and_then(|active| wal2::read_sync_proof(&root, &m.epoch, active.file))
+                .map_or(0, |(sh, _)| sh)
         };
+        let durable = m
+            .synced_high
+            .unwrap_or(m.high)
+            .max(proof_high)
+            .min(visible_high);
         if durable > 0 {
             view.synced_through = Some(Position {
                 epoch: m.epoch.clone(),

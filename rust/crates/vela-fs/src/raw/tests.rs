@@ -3644,11 +3644,13 @@ fn mixed_clb2_clb3_and_wal2_differential_and_footer_cache() {
 #[test]
 fn clean_cutover_on_fresh_store_vs_legacy_interval_store() {
     // 1. Fresh raw-only store (even with empty `metrics/owner.lock`, hidden `.tmp`,
-    //    or empty subdirectory without recognized legacy interval files):
+    //    empty subdirectory, or non-interval `job.json` without 20-digit interval files):
     let fresh = Temp::new();
     secure::ensure_private_dir(&fresh.0.join("metrics/otlp-empty")).unwrap();
     fs::write(fresh.0.join("metrics/owner.lock"), b"").unwrap();
     fs::write(fresh.0.join("metrics/.temp.tmp"), b"x").unwrap();
+    crate::ensure_otlp_job_record(&fresh.0.join("metrics/otlp-empty"), "otlp-empty", 60_000)
+        .unwrap();
     let mut w = Writer::open(
         &fresh.0,
         EvidenceAccess::Private,
@@ -3662,11 +3664,16 @@ fn clean_cutover_on_fresh_store_vs_legacy_interval_store() {
     assert_eq!(snap.cutover_ns, Some(0));
     assert!(snap.reasons.is_empty());
 
-    // 2. Store with recognized legacy interval metric file:
+    // 2. Store with a real 20-digit legacy interval file (`<k:020>.json`):
     let legacy = Temp::new();
     secure::ensure_private_dir(&legacy.0.join("metrics/otlp-legacy")).unwrap();
-    crate::ensure_otlp_job_record(&legacy.0.join("metrics/otlp-legacy"), "otlp-legacy", 60_000)
-        .unwrap();
+    fs::write(
+        legacy
+            .0
+            .join("metrics/otlp-legacy/00000000000000000001.json"),
+        b"{}",
+    )
+    .unwrap();
     let mut w = Writer::open(
         &legacy.0,
         EvidenceAccess::Private,
@@ -4163,4 +4170,353 @@ fn strict_zero_sync_uses_wal2_and_per_batch_deadline_triggers_sync() {
     std::thread::sleep(std::time::Duration::from_millis(45));
     assert!(w.sync_wal().unwrap());
     assert_eq!(w.position().map(|p| p.sequence), Some(2));
+}
+
+#[test]
+fn storage_full_unclean_recovery_rotates_epoch_and_blocks_old_wal2_append() {
+    let dir = Temp::new();
+    let mut w = dir.writer();
+    w.set_sync_interval(std::time::Duration::from_mins(1));
+    w.append([Ok(point(100)), Ok(point(200))], [], B).unwrap();
+    w.force_sync_wal().unwrap();
+    let old_epoch = dir.manifest().epoch.clone();
+    let wal_name = dir.manifest().active_wal.as_ref().unwrap().name();
+    let wal_path = dir.0.join(ROOT).join(&wal_name);
+    let valid_end = wal2::scan(
+        &File::open(&wal_path).unwrap(),
+        dir.manifest().active_wal.as_ref().unwrap().file,
+        &old_epoch,
+        1,
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap()
+    .valid_end;
+
+    // Write unsynced batch 2, simulate unclean crash, and corrupt batch 2 (torn tail).
+    w.append([Ok(point(300))], [], B).unwrap();
+    let cur_bytes = w.bytes().unwrap();
+    w.simulate_crash();
+    let mut raw_bytes = fs::read(&wal_path).unwrap();
+    raw_bytes[valid_end as usize + 5] ^= 0xFF;
+    fs::write(&wal_path, &raw_bytes).unwrap();
+
+    // Reopen with a tight disk_cap: enough for manifest + CURRENT update (~600B),
+    // NOT enough for staging a new CLB3 recovery block + manifest!
+    let tight_cap = cur_bytes + 700;
+    let mut w2 = Writer::open_with_budget(
+        &dir.0,
+        EvidenceAccess::Private,
+        Limits::default(),
+        10,
+        Some(tight_cap),
+    )
+    .unwrap();
+    let m = dir.manifest();
+    assert_ne!(
+        m.epoch, old_epoch,
+        "StorageFull unclean recovery must still rotate manifest epoch"
+    );
+    let active = m
+        .active_wal
+        .as_ref()
+        .expect("WAL2 must be preserved when recovery seal does not fit");
+    assert_eq!(active.epoch.as_deref(), Some(old_epoch.as_str()));
+    assert!(m.losses.iter().any(|l| l.cause == "power_loss_gap"));
+    assert!(
+        m.frames.is_empty(),
+        "no recovery block should be published under tight_cap"
+    );
+    // No orphan recovery blocks left behind and total bytes stay within tight_cap.
+    let root = dir.0.join(ROOT);
+    assert!(
+        fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .all(|e| !e.file_name().to_string_lossy().starts_with("block-"))
+    );
+    assert!(w2.bytes().unwrap() <= tight_cap);
+
+    // Valid prefix from old-epoch WAL2 stays readable offline.
+    let snap = read_raw(&dir.0, 0, u64::MAX);
+    assert_eq!(snap.records.len(), 2);
+    assert_eq!(snap.coverage, Coverage::Partial);
+    assert!(snap.reasons.iter().any(|r| r == "power_loss_gap"));
+
+    // Appending while disk is still full (0 headroom above current bytes) MUST fail
+    // (cannot append new rows to old-epoch WAL2 without sealing/rotating first).
+    let cur_used = w2.bytes().unwrap();
+    let full = Budget {
+        cap: cur_used,
+        peak: cur_used,
+        ..B
+    };
+    assert!(matches!(
+        w2.append([Ok(point(400))], [], full),
+        Err(WriteError::Retryable(_))
+    ));
+    assert_eq!(read_raw(&dir.0, 0, u64::MAX).records.len(), 2);
+
+    // Once space frees up, appending seals old-epoch WAL2 and opens a fresh new-epoch WAL2.
+    let out = w2.append([Ok(point(400))], [], B).unwrap();
+    let pos = out.position.unwrap();
+    assert_eq!(pos.epoch, m.epoch);
+    assert_eq!(pos.sequence, 3);
+    let m_after = dir.manifest();
+    assert_eq!(m_after.frames.len(), 1);
+    assert_eq!(m_after.active_wal.as_ref().unwrap().epoch, None);
+    assert_eq!(read_raw(&dir.0, 0, u64::MAX).records.len(), 3);
+}
+
+#[test]
+fn fdatasync_failure_reload_preserves_dirty_state_and_does_not_advance_watermark() {
+    let dir = Temp::new();
+    let mut w = dir.writer();
+    let out1 = append(&mut w, vec![point(100)]);
+    assert_eq!(out1.position.as_ref().map(|p| p.sequence), Some(1));
+    assert_eq!(w.position().map(|p| p.sequence), Some(1));
+    assert_eq!(
+        read_raw(&dir.0, 0, u64::MAX)
+            .synced_through
+            .map(|p| p.sequence),
+        Some(1)
+    );
+
+    // Fail fdatasync (`wal_synced`) on batch 2: in-process reload MUST NOT mark seq 2 durable.
+    writer::FAIL.set("wal_synced");
+    let err = w.append([Ok(point(200))], [], B);
+    writer::FAIL.set("");
+    assert!(matches!(err, Err(WriteError::Visible(_))));
+    assert_eq!(
+        w.position().map(|p| p.sequence),
+        Some(1),
+        "watermark must not advance past failed fdatasync"
+    );
+    assert_eq!(
+        read_raw(&dir.0, 0, u64::MAX)
+            .synced_through
+            .map(|p| p.sequence),
+        Some(1),
+        "offline synced_through must not advance past failed fdatasync"
+    );
+
+    // Dirty flag must still be set so force_sync_wal actually syncs and advances watermark to 2.
+    assert!(w.force_sync_wal().unwrap());
+    assert_eq!(w.position().map(|p| p.sequence), Some(2));
+    assert_eq!(
+        read_raw(&dir.0, 0, u64::MAX)
+            .synced_through
+            .map(|p| p.sequence),
+        Some(2)
+    );
+}
+
+#[test]
+fn lock_free_reader_requires_wal2_synced_proof_even_without_active_marker() {
+    let dir = Temp::new();
+    let mut w = dir.writer();
+    append(&mut w, vec![point(100)]);
+    let root = dir.0.join(ROOT);
+    assert!(!root.join("WAL2_ACTIVE").exists());
+    assert!(root.join("WAL2_SYNCED").exists());
+    assert_eq!(
+        read_raw(&dir.0, 0, u64::MAX)
+            .synced_through
+            .map(|p| p.sequence),
+        Some(1)
+    );
+
+    // Removing WAL2_SYNCED while WAL2_ACTIVE is absent (simulating page-cache write before
+    // fdatasync completes) must NOT allow lock-free readers to infer durability.
+    fs::remove_file(root.join("WAL2_SYNCED")).unwrap();
+    let snap_missing = read_raw(&dir.0, 0, u64::MAX);
+    assert_eq!(snap_missing.records.len(), 1);
+    assert_eq!(snap_missing.synced_through, None);
+
+    // Corrupted WAL2_SYNCED proof must also be rejected.
+    fs::write(root.join("WAL2_SYNCED"), [0xFFu8; 48]).unwrap();
+    let snap_corrupt = read_raw(&dir.0, 0, u64::MAX);
+    assert_eq!(snap_corrupt.records.len(), 1);
+    assert_eq!(snap_corrupt.synced_through, None);
+
+    // A subsequent synced append writes a fresh valid WAL2_SYNCED proof.
+    append(&mut w, vec![point(200)]);
+    assert_eq!(
+        read_raw(&dir.0, 0, u64::MAX)
+            .synced_through
+            .map(|p| p.sequence),
+        Some(2)
+    );
+}
+
+#[test]
+fn flush_on_shutdown_fallback_resets_dirty_marker_for_subsequent_grouped_appends() {
+    let dir = Temp::new();
+    let mut w = dir.writer();
+    w.set_sync_interval(std::time::Duration::from_mins(1));
+    w.append([Ok(point(100))], [], B).unwrap();
+    let root = dir.0.join(ROOT);
+    assert!(root.join("WAL2_ACTIVE").exists());
+
+    // Tight budget forces flush_on_shutdown into fallback sync (removing WAL2_ACTIVE).
+    let used = w.bytes().unwrap();
+    let tight = Budget {
+        cap: used,
+        peak: used,
+        ..B
+    };
+    w.flush_on_shutdown(tight).unwrap();
+    assert!(!root.join("WAL2_ACTIVE").exists());
+    assert!(root.join("WAL2_SYNCED").exists());
+
+    // Continuing to append under grouped sync on the same live writer MUST recreate WAL2_ACTIVE.
+    w.append([Ok(point(200))], [], B).unwrap();
+    assert!(
+        root.join("WAL2_ACTIVE").exists(),
+        "dirty_marker_written must be reset so subsequent grouped appends recreate WAL2_ACTIVE"
+    );
+}
+
+#[test]
+fn small_cap_seal_and_retry_propagates_non_resource_errors_and_reloads() {
+    let dir = Temp::new();
+    let mut w = dir.writer();
+    // Small cap (< 32 MiB -> wal_cap = cap / 8 < 4 MiB) enters small-cap seal-and-retry.
+    let small_cap = 32 << 10;
+    let small_b = Budget {
+        cap: small_cap,
+        peak: small_cap,
+        ..B
+    };
+    // Fill WAL2 near wal_cap (4 KiB) with one large-label sample.
+    let mut big = point(100);
+    Arc::make_mut(&mut big.series)
+        .labels
+        .insert("pad".into(), "a".repeat(2500).into());
+    w.append([Ok(big.clone())], [], small_b).unwrap();
+
+    // Inject non-resource compaction error (`block_synced`) during seal-and-retry.
+    writer::FAIL.set("block_synced");
+    let res = w.append([Ok(big.clone())], [], small_b);
+    writer::FAIL.set("");
+    assert!(
+        res.is_err(),
+        "non-resource compact failure during seal-and-retry must propagate"
+    );
+
+    // After clearing fault, retry succeeds cleanly (seals first, then appends).
+    let out = w.append([Ok(big)], [], small_b).unwrap();
+    assert_eq!(out.accepted, [0]);
+    assert_eq!(read_raw(&dir.0, 0, u64::MAX).records.len(), 2);
+}
+
+#[test]
+fn clb3_selective_skip_rejects_out_of_range_constant_flags() {
+    use super::codec::clb3;
+
+    // 1. Direct codec check: constant flags_mode=1 with u32::MAX + 1 (4294967296).
+    let mut r0 = Record {
+        sequence: 1,
+        sample: sample(100, V::Int(10)),
+    };
+    let mut r1 = Record {
+        sequence: 2,
+        sample: sample(200, V::Int(20)),
+    };
+    r0.sample.flags = 7;
+    r1.sample.flags = 7;
+    let series = r0.sample.series.clone();
+    let group = clb3::encode_group(&[(0, vec![r0, r1])]);
+    let mut cursor = group.as_slice();
+    let mut batches = Vec::new();
+    clb3::decode_batch_table(&mut cursor, &mut batches).unwrap();
+    assert_eq!(codec::get(&mut cursor).unwrap(), 1);
+    assert_eq!(codec::get(&mut cursor).unwrap(), 0);
+    let mut decoded_keys = clb3::KeysV3::default();
+    let (mut s0, mut s1, mut si) = (Vec::new(), Vec::new(), Vec::new());
+    clb3::keys(
+        &mut cursor,
+        &batches,
+        u64::MAX,
+        true,
+        &mut decoded_keys,
+        &mut s0,
+        &mut s1,
+        &mut si,
+    )
+    .unwrap();
+    // body[0] = col_flags (start=const(1), exp=all_true(1), flags=const(1)),
+    // body[1] = start_ns varint (1), body[2] = constant flags varint (7).
+    assert_eq!((cursor[0] >> 4) & 0x03, 1);
+    assert_eq!(cursor[2], 7);
+    let mut bad_body = Vec::new();
+    bad_body.extend_from_slice(&cursor[..2]);
+    codec::put(u64::from(u32::MAX) + 1, &mut bad_body); // 4294967296
+    bad_body.extend_from_slice(&cursor[3..]);
+    assert!(clb3::skip(&mut bad_body.as_slice(), 2, false).is_err());
+    assert!(clb3::records(&mut bad_body.as_slice(), &decoded_keys, &series).is_err());
+}
+
+#[test]
+fn wal2_scan_budget_and_group_stop_on_wal_ceiling() {
+    // 1. ScanBudget must abort BEFORE allocating column decode vectors for oversized batches.
+    let dir = Temp::new();
+    let mut w = dir.writer();
+    let rows: Vec<Sample> = (0..1000u64).map(|i| point(100 + i)).collect();
+    append(&mut w, rows);
+    let m = dir.manifest();
+    let active = m.active_wal.as_ref().unwrap();
+    let wal_file = File::open(dir.0.join(ROOT).join(active.name())).unwrap();
+    // Tiny memory limit (512 bytes) is smaller than 1000 * 24-byte temp column vectors,
+    // even when time range `(999_999..=999_999)` excludes all rows.
+    let mut tiny_budget = wal2::ScanBudget::new(None, Some(100_000), Some(512));
+    let scanned = wal2::scan(
+        &wal_file,
+        active.file,
+        &m.epoch,
+        active.base_sequence,
+        Some((999_999, 999_999)),
+        None,
+        None,
+        Some(&mut tiny_budget),
+    )
+    .unwrap();
+    assert!(
+        scanned.exhausted,
+        "ScanBudget must reject oversized batch temp allocation even when rows are out-of-range"
+    );
+
+    // 2. Multi-member group stops consuming further members upon hitting WAL ceiling instead
+    //    of permanently rejecting all remaining members with losses.
+    let d2 = Temp::new();
+    let mut w2 = d2.writer();
+    let cap = 32 << 10; // wal_cap = 4 KiB
+    let tight_b = Budget {
+        cap,
+        peak: cap,
+        ..B
+    };
+    let make_big = |t: u64| {
+        let mut s = point(t);
+        Arc::make_mut(&mut s.series)
+            .labels
+            .insert("pad".into(), "x".repeat(3000).into());
+        s
+    };
+    let mut members = (0..5u64).map(|i| ([Ok(make_big(100 + i))], Vec::<Loss>::new()));
+    let first = w2.append_group(&mut members, tight_b).unwrap();
+    assert!(
+        first.len() < 5,
+        "group must stop consuming members after hitting WAL ceiling, got {}",
+        first.len()
+    );
+    assert_eq!(first[0].accepted, [0]);
+    assert_eq!(first[0].rejected, 0);
+    // Remaining members still in the iterator succeed cleanly on the next call (which seals first).
+    let rest = w2.append_group(&mut members, tight_b).unwrap();
+    assert!(!rest.is_empty());
+    assert_eq!(rest[0].accepted, [0]);
+    assert_eq!(rest[0].rejected, 0);
 }

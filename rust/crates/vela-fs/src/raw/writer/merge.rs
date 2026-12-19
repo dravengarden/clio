@@ -420,7 +420,7 @@ impl Writer {
                 let scanned = super::wal2::scan(
                     &file,
                     active.file,
-                    &w.m.epoch,
+                    active.header_epoch(&w.m.epoch),
                     active.base_sequence,
                     None,
                     None,
@@ -465,8 +465,10 @@ impl Writer {
                 .push(r);
         }
         w.m.frames.retain(|f| f.block);
+        let start_file = w.max_block_file_for_gen(w.m.generation)?;
         for (i, rows) in parts.into_values().enumerate() {
-            let f = w.seal_partition(b, i as u64 + 1, sort(rows)?.into_iter().map(Ok))?;
+            let file_num = start_file.checked_add(i as u64 + 1).ok_or_else(invalid)?;
+            let f = w.seal_partition(b, file_num, sort(rows)?.into_iter().map(Ok))?;
             w.m.frames.push(f);
         }
         w.used.set(None);

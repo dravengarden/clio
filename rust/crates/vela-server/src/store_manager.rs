@@ -1179,14 +1179,21 @@ impl StreamManager {
             evidence_access,
         );
 
-        let legacy_metrics_bytes = dir_bytes(&metrics_root).unwrap_or(0);
-        let raw_existing_bytes = dir_bytes(&data_dir.join(raw::ROOT)).unwrap_or(0);
-        let non_raw_bytes = storage_bytes(&data_dir)
-            .unwrap_or(0)
-            .saturating_sub(raw_existing_bytes);
-        let raw_disk_cap = metrics_max_bytes
-            .saturating_sub(legacy_metrics_bytes)
-            .min(global_max_bytes.saturating_sub(non_raw_bytes));
+        // Fail closed on disk-usage stat failures: pass 0 recovery headroom so startup
+        // syncs/preserves any existing WAL2 without creating new blocks over uncertain budgets.
+        let raw_disk_cap = match (
+            dir_bytes(&metrics_root),
+            dir_bytes(&data_dir.join(raw::ROOT)),
+            storage_bytes(&data_dir),
+        ) {
+            (Ok(legacy_metrics_bytes), Ok(raw_existing_bytes), Ok(total_storage_bytes)) => {
+                let non_raw_bytes = total_storage_bytes.saturating_sub(raw_existing_bytes);
+                metrics_max_bytes
+                    .saturating_sub(legacy_metrics_bytes)
+                    .min(global_max_bytes.saturating_sub(non_raw_bytes))
+            }
+            _ => 0,
+        };
 
         let mut raw = raw::Writer::open_with_budget(
             &data_dir,
@@ -1466,25 +1473,36 @@ impl StreamManager {
         if let Ok(mut raw) = self.raw.lock() {
             let now = now_epoch_ms();
             let now_ns = now.saturating_mul(1_000_000);
-            let before = raw.used().unwrap_or(0);
-            let legacy = dir_bytes(&self.data_dir.join("metrics")).unwrap_or(0);
-            let metric_cap = self.metrics_max_bytes.saturating_sub(legacy);
-            let total_disk = dir_bytes(&self.data_dir).unwrap_or(before);
-            let other_disk = total_disk.saturating_sub(before);
-            let global_cap = write_admission_cap(self.global_max_bytes).saturating_sub(other_disk);
-            let cap = metric_cap.min(global_cap);
-            let peak = before.saturating_add(raw.workspace(now_ns)).min(cap);
-            let budget = raw::Budget {
-                cap,
-                peak,
-                max_services: self.max_streams,
-                now_ns,
-                cutoff_ns: now
-                    .saturating_sub(self.metrics_max_age_ms)
-                    .saturating_mul(1_000_000),
-            };
-            if raw.flush_on_shutdown(budget).is_err() {
-                let _ = raw.force_sync_wal();
+            // Fail closed on disk-usage stat errors: only sync the existing WAL2 instead
+            // of sealing new blocks against a fabricated budget.
+            match (
+                raw.used(),
+                dir_bytes(&self.data_dir.join("metrics")),
+                dir_bytes(&self.data_dir),
+            ) {
+                (Ok(before), Ok(legacy), Ok(total_disk)) => {
+                    let metric_cap = self.metrics_max_bytes.saturating_sub(legacy);
+                    let other_disk = total_disk.saturating_sub(before);
+                    let global_cap =
+                        write_admission_cap(self.global_max_bytes).saturating_sub(other_disk);
+                    let cap = metric_cap.min(global_cap);
+                    let peak = before.saturating_add(raw.workspace(now_ns)).min(cap);
+                    let budget = raw::Budget {
+                        cap,
+                        peak,
+                        max_services: self.max_streams,
+                        now_ns,
+                        cutoff_ns: now
+                            .saturating_sub(self.metrics_max_age_ms)
+                            .saturating_mul(1_000_000),
+                    };
+                    if raw.flush_on_shutdown(budget).is_err() {
+                        let _ = raw.force_sync_wal();
+                    }
+                }
+                _ => {
+                    let _ = raw.force_sync_wal();
+                }
             }
         }
         drop(log_writers);

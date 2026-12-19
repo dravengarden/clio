@@ -1315,7 +1315,7 @@ pub(in crate::raw) fn skip(b: &mut &[u8], n: usize, exponential: bool) -> io::Re
     match flags_mode {
         0 => {}
         1 => {
-            get(b)?;
+            u32::try_from(get(b)?).map_err(|_| invalid())?;
         }
         2 => {
             let width = byte(b)?;

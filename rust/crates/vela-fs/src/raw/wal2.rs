@@ -2,12 +2,13 @@
 //! (`SeriesDef` strictly before `SampleBatch`, plus `LossRecord`) supporting
 //! grouped `fdatasync`, lock-free prefix scanning, and torn-tail power-loss detection.
 use super::{
-    File, Hash, Loss, MAX_FRAME, Record, Sample, Series, block,
+    File, Hash, Loss, MAX_FRAME, Path, Record, Sample, Series, block,
     codec::{self, binary, get, put},
     crc32c::{crc32c, crc32c_append},
     fold::{self, Map},
     hash, invalid, io, pread_into,
     selector::Filter,
+    small,
 };
 use std::sync::Arc;
 use vela_core::raw::{Kind, SampleValue as V};
@@ -16,6 +17,8 @@ pub(super) const MAGIC: [u8; 4] = *b"WAL2";
 pub(super) const VERSION: u16 = 2;
 pub(super) const HEADER_LEN: usize = 36;
 const FRAME_HEADER_LEN: usize = 9;
+const SYNC_PROOF_MAGIC: [u8; 4] = *b"W2SP";
+pub(super) const SYNC_PROOF_LEN: usize = 48;
 
 const KIND_SERIES_DEF: u8 = 1;
 const KIND_SAMPLE_BATCH: u8 = 2;
@@ -77,6 +80,54 @@ pub(super) fn verify_header(
         return Err(invalid());
     }
     Ok(())
+}
+
+/// Encode a fixed 48-byte CRC32C-checked durability proof (`WAL2_SYNCED`) written
+/// strictly after `fdatasync` succeeds for `(epoch, wal_id, synced_high, synced_offset)`.
+pub(super) fn encode_sync_proof(
+    epoch: &str,
+    wal_id: u64,
+    synced_high: u64,
+    synced_offset: u64,
+) -> io::Result<[u8; SYNC_PROOF_LEN]> {
+    let epoch_bytes = parse_epoch_hex(epoch)?;
+    let mut out = [0u8; SYNC_PROOF_LEN];
+    out[0..4].copy_from_slice(&SYNC_PROOF_MAGIC);
+    out[4..20].copy_from_slice(&epoch_bytes);
+    out[20..28].copy_from_slice(&wal_id.to_le_bytes());
+    out[28..36].copy_from_slice(&synced_high.to_le_bytes());
+    out[36..44].copy_from_slice(&synced_offset.to_le_bytes());
+    let crc = crc32c(&out[0..44]);
+    out[44..48].copy_from_slice(&crc.to_le_bytes());
+    Ok(out)
+}
+
+/// Read and authenticate `WAL2_SYNCED` for `(expected_epoch, expected_wal_id)`.
+/// Returns `Some((synced_high, synced_offset))` only if the proof matches and passes CRC32C.
+pub(super) fn read_sync_proof(
+    root: &Path,
+    expected_epoch: &str,
+    expected_wal_id: u64,
+) -> Option<(u64, u64)> {
+    let expected_epoch_bytes = parse_epoch_hex(expected_epoch).ok()?;
+    let bytes = small(&root.join(super::writer::WAL2_SYNCED_PROOF), SYNC_PROOF_LEN).ok()?;
+    if bytes.len() != SYNC_PROOF_LEN || bytes[0..4] != SYNC_PROOF_MAGIC {
+        return None;
+    }
+    let expected_crc = u32::from_le_bytes(bytes[44..48].try_into().ok()?);
+    if crc32c(&bytes[0..44]) != expected_crc {
+        return None;
+    }
+    if bytes[4..20] != expected_epoch_bytes {
+        return None;
+    }
+    let wal_id = u64::from_le_bytes(bytes[20..28].try_into().ok()?);
+    if wal_id != expected_wal_id {
+        return None;
+    }
+    let synced_high = u64::from_le_bytes(bytes[28..36].try_into().ok()?);
+    let synced_offset = u64::from_le_bytes(bytes[36..44].try_into().ok()?);
+    Some((synced_high, synced_offset))
 }
 
 /// Best-effort preallocation on Linux so `fdatasync` skips inode-size metadata flushes.
@@ -155,12 +206,32 @@ impl Encoder {
 
     pub(super) fn clear_frames(&mut self) {
         self.frame_buf.clear();
+        self.payload_buf.clear();
         self.pending_defs.clear();
-        if self.frame_buf.capacity() > 128 << 10 {
+        if self.frame_buf.capacity() > 256 << 10 {
             self.frame_buf.shrink_to(64 << 10);
         }
-        if self.payload_buf.capacity() > 128 << 10 {
+        if self.payload_buf.capacity() > 256 << 10 {
             self.payload_buf.shrink_to(64 << 10);
+        }
+        if self.pending_defs.capacity() > 256 {
+            self.pending_defs.shrink_to(0);
+        }
+    }
+
+    /// Release oversized scratch buffers immediately (e.g. after commit or error return).
+    pub(super) fn release_scratch(&mut self, max_keep: usize) {
+        self.frame_buf.clear();
+        self.payload_buf.clear();
+        self.pending_defs.clear();
+        if self.frame_buf.capacity() > max_keep {
+            self.frame_buf.shrink_to(max_keep);
+        }
+        if self.payload_buf.capacity() > max_keep {
+            self.payload_buf.shrink_to(max_keep);
+        }
+        if self.pending_defs.capacity() > 64 {
+            self.pending_defs.shrink_to(0);
         }
     }
 
@@ -180,12 +251,18 @@ impl Encoder {
         self.series_ids.contains_key(hash)
     }
 
-    /// Conservative resident memory retained by this encoder's series map.
+    /// Conservative resident memory retained by this encoder's series map and scratch buffers.
     pub(super) fn memory_bytes(&self) -> usize {
         self.series_ids
             .capacity()
             .saturating_mul(size_of::<Hash>() + size_of::<u32>() + 16)
-            .saturating_add(self.pending_defs.len().saturating_mul(40))
+            .saturating_add(
+                self.pending_defs
+                    .capacity()
+                    .saturating_mul(size_of::<(Hash, u32)>()),
+            )
+            .saturating_add(self.frame_buf.capacity())
+            .saturating_add(self.payload_buf.capacity())
     }
 
     /// Encode new `SeriesDef` entries (strictly before `SampleBatch`) and a `SampleBatch`
@@ -462,20 +539,28 @@ impl Encoder {
     }
 }
 
-/// Optional incremental pacing & row-weight budget for lock-free WAL2 snapshot scans.
+/// Optional incremental pacing & memory/row-weight budget for lock-free WAL2 snapshot scans.
 pub(super) struct ScanBudget<'a> {
     pub pace: Option<&'a vela_compute::Pacer>,
     pub live_limit: Option<u64>,
     pub live: u64,
+    pub mem_limit: Option<usize>,
+    pub mem_used: usize,
     pub exhausted: bool,
 }
 
 impl<'a> ScanBudget<'a> {
-    pub(super) fn new(pace: Option<&'a vela_compute::Pacer>, live_limit: Option<u64>) -> Self {
+    pub(super) fn new(
+        pace: Option<&'a vela_compute::Pacer>,
+        live_limit: Option<u64>,
+        mem_limit: Option<usize>,
+    ) -> Self {
         Self {
             pace,
             live_limit,
             live: 0,
+            mem_limit,
+            mem_used: 0,
             exhausted: false,
         }
     }
@@ -485,6 +570,30 @@ impl<'a> ScanBudget<'a> {
             self.exhausted = true;
             return false;
         }
+        true
+    }
+
+    /// Verify a transient allocation (`payload`, column decode vectors) fits inside `mem_limit`
+    /// BEFORE allocating it.
+    fn check_temp(&mut self, bytes: usize) -> bool {
+        if self
+            .mem_limit
+            .is_some_and(|lim| self.mem_used.saturating_add(bytes) > lim)
+        {
+            self.exhausted = true;
+            return false;
+        }
+        true
+    }
+
+    /// Charge persistent scan memory (e.g. `series_table` entries) BEFORE allocating/parsing.
+    fn charge_persistent(&mut self, bytes: usize) -> bool {
+        let next = self.mem_used.saturating_add(bytes);
+        if self.mem_limit.is_some_and(|lim| next > lim) {
+            self.exhausted = true;
+            return false;
+        }
+        self.mem_used = next;
         true
     }
 
@@ -620,7 +729,7 @@ pub(super) fn scan(
             break;
         }
         if let Some(b) = budget.as_deref_mut()
-            && !b.charge_io(FRAME_HEADER_LEN + payload_len)
+            && (!b.check_temp(payload_len) || !b.charge_io(FRAME_HEADER_LEN + payload_len))
         {
             out.exhausted = true;
             break;
@@ -714,6 +823,13 @@ fn decode_series_def(
             return Err(invalid());
         };
         b = rest;
+        // Budget slot + potential parsed series memory BEFORE allocating/parsing.
+        if let Some(bd) = budget.as_deref_mut()
+            && !bd.check_temp(block::parsed_bytes(len).saturating_add(size_of::<WalSeriesEntry>()))
+        {
+            truncate(table, &mut defs_out);
+            return Ok(());
+        }
         let selected = match resolve_series(bytes, filter, known) {
             Ok(selected) => selected,
             Err(e) => {
@@ -721,12 +837,18 @@ fn decode_series_def(
                 return Err(e);
             }
         };
-        if selected.is_some()
-            && let Some(bd) = budget.as_deref_mut()
-            && !bd.charge_io(block::parsed_bytes(len))
-        {
-            truncate(table, &mut defs_out);
-            return Ok(());
+        if let Some(bd) = budget.as_deref_mut() {
+            let slot_mem = size_of::<WalSeriesEntry>().saturating_add(if selected.is_some() {
+                block::parsed_bytes(len)
+            } else {
+                0
+            });
+            if !bd.charge_persistent(slot_mem)
+                || (selected.is_some() && !bd.charge_io(block::parsed_bytes(len)))
+            {
+                truncate(table, &mut defs_out);
+                return Ok(());
+            }
         }
         if let Some(defs) = defs_out.as_deref_mut()
             && let Ok(sid_u32) = u32::try_from(sid)
@@ -841,6 +963,24 @@ fn decode_sample_batch<S: WalSeriesSlot>(
         return Err(invalid());
     }
     let last_seq = seq_base.checked_add(count as u64 - 1).ok_or_else(invalid)?;
+
+    // Budget temporary column decode vectors (`sids`, `events`, `starts`, `sample_flags`)
+    // BEFORE allocating them, even if rows will later be filtered out of range.
+    if let Some(bd) = budget.as_deref_mut() {
+        let per_row = size_of::<usize>()
+            + 8
+            + 8
+            + if flags_byte & BATCH_ALL_FLAGS_ZERO != 0 {
+                0
+            } else {
+                4
+            };
+        let temp_bytes = count.saturating_mul(per_row);
+        if !bd.check_temp(temp_bytes) {
+            out.exhausted = true;
+            return Ok(());
+        }
+    }
 
     // Series IDs.
     let sid_bytes_len = count.checked_mul(4).ok_or_else(invalid)?;
