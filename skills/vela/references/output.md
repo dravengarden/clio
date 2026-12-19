@@ -133,3 +133,14 @@ from the CLI.
 
 `owner_busy: true` means another process owns the stream and nothing was
 changed.
+
+`vela maintain --force-compact --config FILE --json` merges the
+raw metric blocks of a stopped server:
+
+```json
+{"compacted": {"merged": 4, "waiting": 0, "bytes_before": 9120000,
+ "bytes_after": 4800000}}
+```
+
+If blocks are still `waiting`, `deferred` gives the reason. The command then
+exits with an error, and no samples are lost.

@@ -92,7 +92,7 @@ literal := "string" | number | true | false | null
 ## 5. `log_fs` layout detection
 
 A `log_fs` source reads both layouts in the same directory listing: store
-files (`active-<n>.jsonl`, `seg-<n>.jsonl.zst` + `.idx.json`) and legacy (0.1)
+files (`active-<n>.jsonl`, `seg-<n>.col` or `seg-<n>.jsonl.zst` + `.idx.json`) and legacy (0.1)
 files (`active.jsonl`, `seg-<min>-<max>-<seq>.jsonl.zst` + legacy sidecars). A plain
 NDJSON file can be queried directly with `vela query --file` (read-only;
 legacy rows and `record` lines detected automatically, other JSON lines via `--map`).

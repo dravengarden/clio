@@ -70,7 +70,7 @@ flowchart LR
     Apps -->|"OTLP/HTTP (Protobuf / JSON)\n127.0.0.1:4318 or Unix socket"| S["vela serve"]
 
     subgraph Vela["Single Rust Binary (vela)"]
-      S --> FS[("Local Store (vela-observability-fs)\nlogs/<svc>/, metrics/, traces/<svc>/\nactive.jsonl + seg.jsonl.zst + idx")]
+      S --> FS[("Local Store (vela-observability-fs)\nlogs/<svc>/, metrics/, traces/<svc>/\nactive.jsonl + seg.col + idx")]
       S -.->|"Optional Remote Pipeline\n(Filter -> Redact -> Budget -> EvidenceRef)"| RS["RemoteSink Trait"]
       FS --> CLI["vela query / agg / trace / tail / stats\n(direct disk read, no daemon needed)"]
     end
@@ -151,7 +151,8 @@ The existing `vela-observability-fs` storage engine is retained as-is for its pr
 performance and crash-consistency properties:
 
 - **Layout per stream:** `owner.lock`, `policy.json`, `pruned.json`,
-  `active-<n>.jsonl`, immutable `seg-<n>.jsonl.zst`, atomic `seg-<n>.idx.json`.
+  `active-<n>.jsonl`, immutable `seg-<n>.col` (`seg-<n>.jsonl.zst` before VLC1),
+  atomic `seg-<n>.idx.json`.
 - **Write path:** Bounded in-memory queue → ~1 s append batches → `fsync` only
   on rotation (`8 MiB` or `1 h`) → rate-limited background zstd compression →
   age + byte-budget retention.
